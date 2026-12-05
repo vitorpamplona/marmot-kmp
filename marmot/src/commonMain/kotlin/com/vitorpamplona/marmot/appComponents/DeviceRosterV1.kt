@@ -195,7 +195,7 @@ data class DeviceEntryV1(
     val status: DeviceStatusV1 = DeviceStatusV1.ACTIVE,
     /** The `KeyPackageRef` the device announced for its slot, raw (no length prefix). */
     val announcedKeyPackage: HexKey? = null,
-    /** The public key it signs its device tags with; absent until its first Commit sets it. */
+    /** The public key it signs its device tags with: the Add that links the device sets it (marmot#521); absent in an entry an approver before that rule made, until the device's first Commit. */
     val tagSignatureKey: HexKey? = null,
     /** Its history key (`account-sync.md`); an opaque hint checked for bounds only. */
     val historyKey: HexKey? = null,
