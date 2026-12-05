@@ -1139,7 +1139,8 @@ class MarmotDeviceGroupManager internal constructor(
             val moved = roster.devices.firstOrNull { it.slot != ownSlot && it.status == DeviceStatusV1.MOVED } ?: return@withLock null
             val m = manager
             if (m != null && m.lifecycle(nostrId) != GroupLifecycleState.STABLE) return@withLock null
-            val leaf = leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(moved.slot) }?.first
+            // `Key binding`: the leaf that signs with the entry's key goes, whatever its tag says.
+            val leaf = deviceGroup()?.view()?.let { leafOfKey(it, moved.tagSignatureKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(moved.slot) }?.first
             return@withLock stageRosterUpdate(listOfNotNull(leaf), listOf(RosterOperationV1.RemoveDevice(moved.slot)))
         }
 
