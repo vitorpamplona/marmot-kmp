@@ -47,6 +47,12 @@ class DeviceGroupLinkJoinPolicy(
         check(DeviceRosterRules.isRequired(group.extensions)) { "The link's Welcome must join a device group" }
         val signerKey = group.leafNode(groupInfoSigner)?.signatureKey?.toHexKey()
         check(signerKey == link.welcomeSenderKey) { "The Welcome is not from the leaf the link named" }
+        // `device-roster-v1.md` "Key binding" (marmot#521): the roster announces the confirmed
+        // KeyPackage with this leaf's signature key, or, from an approver before the rule, no key.
+        val roster = checkNotNull(DeviceRosterRules.rosterOf(group.extensions)) { "The device group has no roster" }
+        val entry = checkNotNull(roster.devices.firstOrNull { it.announcedKeyPackage == link.keyPackageRef }) { "The roster does not announce the link's KeyPackage" }
+        val ownKey = group.leafNode(group.myLeafIndex)?.signatureKey?.toHexKey()
+        check(entry.tagSignatureKey == null || entry.tagSignatureKey == ownKey) { "The roster binds this device's entry to another key" }
         MarmotGroupPolicy.validateJoinedChecks(group, groupInfoSigner, groupInfoExtensions)
     }
 }

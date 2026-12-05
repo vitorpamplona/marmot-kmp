@@ -24,6 +24,7 @@ import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.tree.Extension
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 
 /**
  * The receiver rules of `marmot.account.device-roster.v1` (`0x800e`) and the one GroupContext rule of
@@ -79,7 +80,37 @@ object DeviceRosterRules {
         val wasRequired = isRequired(parentExtensions)
         val isRequired = isRequired(resulting.extensions)
         check(wasRequired == isRequired) { "device roster: a group requires 0x800e from its creation or never" }
-        if (isRequired) validateState(resulting)
+        if (isRequired) {
+            validateState(resulting)
+            validateKeyBinding(parentExtensions, resulting)
+        }
+    }
+
+    /**
+     * `device-roster-v1.md` "Key binding" (marmot#521), as far as the parent's roster and the
+     * resulting state show it: no Commit changes or drops a key an entry holds, a new entry's key is
+     * the signature key of a leaf in the group, and a device removed with its key leaves no leaf that
+     * signs with it. A new entry without a key, from an approver before that rule, still passes.
+     */
+    private fun validateKeyBinding(
+        parentExtensions: List<Extension>,
+        resulting: GroupView,
+    ) {
+        val before = rosterOf(parentExtensions) ?: return
+        val after = rosterOf(resulting.extensions) ?: return
+        val leafKeys = (0 until resulting.leafCount).mapNotNullTo(HashSet()) { resulting.leafNode(it)?.signatureKey?.toHexKey() }
+        for (entry in after.devices) {
+            val prior = before.device(entry.slot)
+            if (prior == null) {
+                entry.tagSignatureKey?.let { check(it in leafKeys) { "device roster: a new entry's key is no leaf's" } }
+            } else if (prior.tagSignatureKey != null) {
+                check(entry.tagSignatureKey == prior.tagSignatureKey) { "device roster: a Commit changed or dropped a device's key" }
+            }
+        }
+        for (prior in before.devices) {
+            val key = prior.tagSignatureKey ?: continue
+            if (after.device(prior.slot) == null) check(key !in leafKeys) { "device roster: a device removed with its key keeps its leaf" }
+        }
     }
 
     /** The same rules on a state joined from a Welcome (joining.md, receiving flow, step 7). */

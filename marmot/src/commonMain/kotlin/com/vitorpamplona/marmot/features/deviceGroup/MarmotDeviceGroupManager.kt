@@ -68,6 +68,7 @@ import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.WireFormat
+import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.KeyPackageBundleCodec
@@ -212,8 +213,6 @@ class MarmotDeviceGroupManager internal constructor(
 
     suspend fun roster(): DeviceRosterV1? = trust().trustedNostrGroupId?.let { groupManager.getGroup(it) }?.let { DeviceRosterRules.rosterOf(it.view().extensions) }
 
-    private fun cachedRoster(): DeviceRosterV1? = deviceGroup()?.let { DeviceRosterRules.rosterOf(it.view().extensions) }
-
     /** The answers queued for inbound traffic (hand-offs for requests): publish them in the device group. */
     fun drainOutbox(): List<OutboundGroupEvent> = outbox.toList().also { outbox.clear() }
 
@@ -223,14 +222,18 @@ class MarmotDeviceGroupManager internal constructor(
 
     /**
      * The `0x800f` entry for a new leaf with [signatureKey], once this device can tag: it trusts a
-     * device group whose roster lists it with its `tag_signature_key`. Empty before that.
+     * device group whose roster lists it with its `tag_signature_key`, and its own first Commit there
+     * has tagged its leaf (`device-tag-v1.md` "Producing tags", marmot#521). Empty before that.
      */
     fun ownTagComponents(signatureKey: ByteArray): List<ComponentData> {
         val t = cached ?: return emptyList()
         val seed = t.tagSigningSeed ?: return emptyList()
-        val roster = cachedRoster() ?: return emptyList()
+        val view = deviceGroup()?.view() ?: return emptyList()
+        val roster = DeviceRosterRules.rosterOf(view.extensions) ?: return emptyList()
         val tagKey = roster.device(t.ownSlot)?.tagSignatureKey ?: return emptyList()
         if (tagKey != Ed25519.keyPairFromSeed(seed.hexToByteArray()).publicKey.toHexKey()) return emptyList()
+        val ownLeaf = view.leafNode(view.myLeafIndex) ?: return emptyList()
+        if (DeviceTagV1.read(ownLeaf, roster) != DeviceTagV1.Claim.Device(t.ownSlot)) return emptyList()
         val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), t.ownSlot.hexToByteArray(), signatureKey, seed.hexToByteArray())
         return listOf(ComponentData(DeviceTagV1.COMPONENT_ID, tag.encode()))
     }
@@ -246,6 +249,36 @@ class MarmotDeviceGroupManager internal constructor(
             if (view.memberIdentityHex(i) != signer.pubKey) null else i to DeviceTagV1.read(leaf, roster)
         }
     }
+
+    /**
+     * The slots whose link is made (`device-group.md` "Approving", marmot#521): a leaf of the device
+     * group carries a tag that reads as the slot, which only the device's own first Commit, or its
+     * founding, puts there. A key in an entry says nothing about it: the Add that links a device
+     * sets it.
+     */
+    private fun madeSlots(
+        view: GroupView,
+        roster: DeviceRosterV1,
+    ): Set<HexKey> =
+        (0 until view.leafCount).mapNotNullTo(HashSet()) { i ->
+            view.leafNode(i)?.let { (DeviceTagV1.read(it, roster) as? DeviceTagV1.Claim.Device)?.slot }
+        }
+
+    /** [madeSlots] of the trusted device group; empty without one. */
+    private suspend fun madeSlots(): Set<HexKey> {
+        val roster = roster() ?: return emptySet()
+        val view = deviceGroup()?.view() ?: return emptySet()
+        return madeSlots(view, roster)
+    }
+
+    /**
+     * The device group's leaf that signs with [key]: the device whose entry holds the key, whatever its
+     * tag says (`device-roster-v1.md` "Key binding").
+     */
+    private fun leafOfKey(
+        view: GroupView,
+        key: HexKey?,
+    ): Int? = key?.let { k -> (0 until view.leafCount).firstOrNull { view.leafNode(it)?.signatureKey?.toHexKey() == k } }
 
     // =================================================================================================
     // Linking: existing device
@@ -345,6 +378,8 @@ class MarmotDeviceGroupManager internal constructor(
                 linkedBy = ownSlot,
                 settings = settings,
                 announcedKeyPackage = link.keyPackageRef,
+                // `device-roster-v1.md` "Key binding" (marmot#521): the Add binds the leaf it adds.
+                tagSignatureKey = keyPackage.leafNode.signatureKey.toHexKey(),
             )
         val update = DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(entry))).encode()
         val isFounding = group.epoch == 0L
@@ -531,8 +566,10 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     /**
-     * The new device's first Commit: its own roster entry with its `tag_signature_key`, and an
-     * UpdatePath leaf tagged under that key. Publish, then [applyStaged].
+     * The new device's first Commit: an UpdatePath leaf tagged under its `tag_signature_key`, with its
+     * own roster entry when a field of it changes (its history key, or the key itself after an
+     * approver from before marmot#521 left it out); a self-update otherwise. Publish, then
+     * [applyStaged].
      */
     suspend fun stageFirstCommit(): Staged =
         lock.withLock {
@@ -545,14 +582,17 @@ class MarmotDeviceGroupManager internal constructor(
             val roster = checkNotNull(DeviceRosterRules.rosterOf(view.extensions))
             val entry = checkNotNull(roster.device(ownSlot)) { "The roster does not list this device" }
             val tagPublic = Ed25519.keyPairFromSeed(seed).publicKey.toHexKey()
+            // `Key binding`: no Commit changes a key the roster holds.
+            check(entry.tagSignatureKey == null || entry.tagSignatureKey == tagPublic) { "The roster binds this device to another key" }
             val leaf = checkNotNull(view.leafNode(view.myLeafIndex))
             val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), ownSlot.hexToByteArray(), leaf.signatureKey, seed)
-            val update = DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(withOwnFields(entry, seed).copy(tagSignatureKey = tagPublic)))).encode()
+            val updated = withOwnFields(entry, seed).copy(tagSignatureKey = tagPublic)
+            val update = if (updated != entry) DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(updated))).encode() else null
             val staged =
                 groupManager.stageOwn(nostrId) { clone ->
                     val v = clone.view()
                     clone.advertiseInNextCommit(checkNotNull(v.leafCapabilities(v.myLeafIndex)), withTag(leaf.extensions, tag))
-                    clone.proposeAppDataUpdate(DeviceRosterV1.COMPONENT_ID, update)
+                    if (update != null) clone.proposeAppDataUpdate(DeviceRosterV1.COMPONENT_ID, update)
                     clone.commit()
                 }
             return@withLock Staged(nostrId, staged)
@@ -560,15 +600,19 @@ class MarmotDeviceGroupManager internal constructor(
 
     /**
      * Whether this device joined a device group through its link (a new link, or a move's destination)
-     * and its first Commit is still to make: the roster there lists it without its `tag_signature_key`.
+     * and its first Commit is still to make: its leaf there does not read as its own yet. The Add that
+     * linked it already set its `tag_signature_key` (marmot#521), so the key says nothing about it.
      */
     suspend fun firstCommitDue(): Boolean {
         val t = trust()
         val nostrId = t.move?.nostrGroupId ?: t.trustedNostrGroupId?.takeIf { !t.unlinked } ?: return false
         val group = groupManager.getGroup(nostrId) ?: return false
         if (!group.isLocalMember()) return false
-        val own = DeviceRosterRules.rosterOf(group.view().extensions)?.device(t.ownSlot) ?: return false
-        return own.tagSignatureKey == null
+        val view = group.view()
+        val roster = DeviceRosterRules.rosterOf(view.extensions) ?: return false
+        roster.device(t.ownSlot) ?: return false
+        val leaf = view.leafNode(view.myLeafIndex) ?: return false
+        return DeviceTagV1.read(leaf, roster) != DeviceTagV1.Claim.Device(t.ownSlot)
     }
 
     // =================================================================================================
@@ -653,7 +697,7 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun stageOwnEntryRefresh(): Staged? =
         lock.withLock {
             val entry = roster()?.device(ownSlot) ?: return@withLock null
-            if (entry.tagSignatureKey == null) return@withLock null
+            if (entry.tagSignatureKey == null || !ownLeafTagged()) return@withLock null
             val current = withOwnFields(entry)
             if (current == entry) return@withLock null
             return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(current)))
@@ -791,10 +835,12 @@ class MarmotDeviceGroupManager internal constructor(
             val roster = checkNotNull(roster())
             val entry = checkNotNull(roster.device(slot)) { "The roster does not list that device" }
             val tagKey = checkNotNull(entry.tagSignatureKey) { "A device whose link may still fail is not removed" }
+            check(slot in madeSlots()) { "A device whose link may still fail is not removed" }
             val t = trust()
             val decidedAt = t.removalDecisions.firstOrNull { it.slot == slot }?.time ?: now
             saveTrust(t.copy(removalDecisions = t.removalDecisions.filterNot { it.slot == slot } + DeviceGroupTrust.SlotTime(slot, decidedAt)))
-            val leaf = leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(slot) }?.first
+            // `Key binding`: the leaf that signs with the entry's key goes, whatever its tag says.
+            val leaf = deviceGroup()?.view()?.let { leafOfKey(it, tagKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(slot) }?.first
             return@withLock stageRosterUpdate(
                 listOfNotNull(leaf),
                 listOf(RosterOperationV1.RemoveDevice(slot), RosterOperationV1.SetRejectedSlot(RejectedSlotV1(slot, RejectionReasonV1.REMOVED, decidedAt, tagKey))),
@@ -816,17 +862,19 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun stageSignOut(): Staged =
         lock.withLock {
             val entry = checkNotNull(roster()?.device(ownSlot)) { "The roster does not list this device" }
-            checkNotNull(entry.tagSignatureKey) { "A device without its tag key signs out on its own" }
+            check(entry.tagSignatureKey != null && ownLeafTagged()) { "A device whose link is not made signs out on its own" }
             return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(status = DeviceStatusV1.LEAVING))))
         }
 
     /** Siblings the roster lists as `leaving` with their key: each is removed as if the user decided to. */
-    suspend fun pendingDepartures(): List<HexKey> =
-        roster()
+    suspend fun pendingDepartures(): List<HexKey> {
+        val made = madeSlots()
+        return roster()
             ?.devices
             .orEmpty()
-            .filter { it.slot != ownSlot && it.status == DeviceStatusV1.LEAVING && it.tagSignatureKey != null }
+            .filter { it.slot != ownSlot && it.status == DeviceStatusV1.LEAVING && it.tagSignatureKey != null && it.slot in made }
             .map { it.slot }
+    }
 
     // =================================================================================================
     // Applying device-group Commits
@@ -926,10 +974,11 @@ class MarmotDeviceGroupManager internal constructor(
             return
         }
         val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return
-        // Links made: the roster lists the new device with its key.
+        // Links made: the new device's own first Commit tagged its leaf (marmot#521).
+        val made = madeSlots(group.view(), roster)
         val approvals =
             t.approvals.map { a ->
-                if (a.outcome == DeviceGroupTrust.Outcome.PENDING && roster.device(a.slot)?.tagSignatureKey != null) a.copy(outcome = DeviceGroupTrust.Outcome.MADE) else a
+                if (a.outcome == DeviceGroupTrust.Outcome.PENDING && a.slot in made) a.copy(outcome = DeviceGroupTrust.Outcome.MADE) else a
             }
         // Every slot a roster this device applied holds as removed, for sign-ins (MDK 2d509151).
         val removed = t.removedSlots.associateBy { it.slot }.toMutableMap()
@@ -988,6 +1037,8 @@ class MarmotDeviceGroupManager internal constructor(
         val own = roster.device(t.ownSlot) ?: return
         val tagKey = Ed25519.keyPairFromSeed(move.tagSigningSeed.hexToByteArray()).publicKey.toHexKey()
         if (own.tagSignatureKey != tagKey) return
+        // The destination's Add set the key (marmot#521): the move waits for this device's first Commit there.
+        if (t.ownSlot !in madeSlots(group.view(), roster)) return
         val m = manager
         if (m != null && m.lifecycle(move.nostrGroupId) != GroupLifecycleState.STABLE) return
 
@@ -1088,7 +1139,8 @@ class MarmotDeviceGroupManager internal constructor(
             val moved = roster.devices.firstOrNull { it.slot != ownSlot && it.status == DeviceStatusV1.MOVED } ?: return@withLock null
             val m = manager
             if (m != null && m.lifecycle(nostrId) != GroupLifecycleState.STABLE) return@withLock null
-            val leaf = leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(moved.slot) }?.first
+            // `Key binding`: the leaf that signs with the entry's key goes, whatever its tag says.
+            val leaf = deviceGroup()?.view()?.let { leafOfKey(it, moved.tagSignatureKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(moved.slot) }?.first
             return@withLock stageRosterUpdate(listOfNotNull(leaf), listOf(RosterOperationV1.RemoveDevice(moved.slot)))
         }
 
@@ -1292,9 +1344,10 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun topUpSiblings(now: Long): List<OutboundGroupEvent> {
         if (!ownLeafTagged()) return emptyList()
         val roster = roster() ?: return emptyList()
+        val made = madeSlots()
         val out = ArrayList<OutboundGroupEvent>()
         for (device in roster.devices) {
-            if (device.slot == ownSlot || device.tagSignatureKey == null) continue
+            if (device.slot == ownSlot || device.slot !in made) continue
             val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway }
             if (stock >= STOCK_LOW) continue
             val packages = issue(device.slot, STOCK_TARGET - stock, now)
@@ -1370,9 +1423,10 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun eligibleSiblings(requireAddToAll: Boolean): List<DeviceEntryV1> {
         val roster = roster() ?: return emptyList()
         val t = trust()
+        val made = madeSlots()
         return roster.devices.filter { d ->
             d.slot != ownSlot &&
-                d.tagSignatureKey != null &&
+                d.slot in made &&
                 (d.status == DeviceStatusV1.ACTIVE || d.status == DeviceStatusV1.INACTIVE) &&
                 (!requireAddToAll || d.addToAllChats) &&
                 t.approvals.none { it.slot == d.slot && it.outcome != DeviceGroupTrust.Outcome.MADE }
@@ -1574,15 +1628,16 @@ class MarmotDeviceGroupManager internal constructor(
                     return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(own.copy(status = DeviceStatusV1.ACTIVE))))
                 }
             }
+            val made = madeSlots()
             for (d in roster.devices) {
-                if (d.slot == ownSlot || d.tagSignatureKey == null) continue
+                if (d.slot == ownSlot || d.slot !in made) continue
                 val since = maxOf(d.linkedAt, lastActivity(d.slot) ?: 0)
                 if (d.status == DeviceStatusV1.ACTIVE && now - since >= INACTIVE_AFTER_SECS) {
                     return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(d.copy(status = DeviceStatusV1.INACTIVE))))
                 }
                 if (d.status == DeviceStatusV1.INACTIVE && !d.keepWhileInactive && now - since >= REMOVE_INACTIVE_AFTER_SECS) {
                     val nostrId = checkNotNull(t.trustedNostrGroupId)
-                    val leaf = leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(d.slot) }?.first
+                    val leaf = deviceGroup()?.view()?.let { leafOfKey(it, d.tagSignatureKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(d.slot) }?.first
                     return@withLock stageRosterUpdate(listOfNotNull(leaf), listOf(RosterOperationV1.RemoveDevice(d.slot), RosterOperationV1.SetRejectedSlot(RejectedSlotV1(d.slot, RejectionReasonV1.REMOVED, now, d.tagSignatureKey))))
                 }
             }

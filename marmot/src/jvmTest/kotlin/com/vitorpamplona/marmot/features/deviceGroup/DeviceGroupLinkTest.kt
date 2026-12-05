@@ -22,8 +22,10 @@ package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.DeviceRosterRules
+import com.vitorpamplona.marmot.appComponents.DeviceRosterUpdateV1
 import com.vitorpamplona.marmot.appComponents.DeviceRosterV1
 import com.vitorpamplona.marmot.appComponents.DeviceTagV1
+import com.vitorpamplona.marmot.appComponents.RosterOperationV1
 import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
@@ -43,6 +45,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -121,13 +124,18 @@ class DeviceGroupLinkTest {
 
             assertEquals(nostrId, phone.deviceGroups.joinLinkWelcome(assertNotNull(founding.welcomeBytes), linked.bundle, now))
             assertNull(phone.deviceGroups.trust().pendingLink)
-            // Until its first Commit the phone's entry has no tag key and its leaf is unclaimed.
-            assertNull(
+            // The Add bound the confirmed KeyPackage's key (marmot#521); until its first Commit the
+            // phone's leaf is still unclaimed and the link is not made.
+            assertEquals(
+                linked.bundle.keyPackage.leafNode.signatureKey
+                    .toHexKey(),
                 phone.deviceGroups
                     .roster()!!
                     .device(phoneSlot)!!
                     .tagSignatureKey,
             )
+            assertTrue(phone.deviceGroups.firstCommitDue())
+            assertTrue(DeviceTagV1.Claim.Device(phoneSlot) !in phone.deviceGroups.claims(nostrId))
             assertEquals(
                 DeviceGroupTrust.Outcome.PENDING,
                 laptop.deviceGroups
@@ -252,6 +260,41 @@ class DeviceGroupLinkTest {
                     it.commit()
                 }
             }
+        }
+
+    @Test
+    fun theRosterBindsEachDeviceToItsLeafsKey() =
+        runBlocking<Unit> {
+            val laptop = Device(laptopSlot)
+            val phone = Device(phoneSlot)
+            val linked = pair(laptop, phone)
+            val founding = laptop.deviceGroups.approve(linked.link, linked.bundle.keyPackage.toTlsBytes(), phoneSlot, "Phone", now)
+            laptop.deviceGroups.applyStaged(founding)
+            val nostrId = founding.nostrGroupId
+            phone.deviceGroups.joinLinkWelcome(founding.welcomeBytes!!, linked.bundle, now)
+            val first = phone.deviceGroups.stageFirstCommit()
+            laptop.deviceGroups.processCommit(nostrId, first.framedCommitBytes)
+            phone.deviceGroups.applyStaged(first)
+            assertFalse(phone.deviceGroups.firstCommitDue())
+
+            val roster = laptop.deviceGroups.roster()!!
+            val laptopEntry = roster.device(laptopSlot)!!
+
+            suspend fun commit(
+                device: Device,
+                vararg ops: RosterOperationV1,
+            ) = device.groups.stageOwn(nostrId) {
+                it.proposeAppDataUpdate(DeviceRosterV1.COMPONENT_ID, DeviceRosterUpdateV1(ops.toList()).encode())
+                it.commit()
+            }
+
+            // No Commit rewrites or drops a key the roster holds, the device's own included.
+            assertReason("changed or dropped") { commit(phone, RosterOperationV1.SetDevice(laptopEntry.copy(tagSignatureKey = KeyPair().pubKey.toHexKey()))) }
+            assertReason("changed or dropped") { commit(laptop, RosterOperationV1.SetDevice(laptopEntry.copy(tagSignatureKey = null))) }
+            // A device removed with its key takes its leaf with it.
+            assertReason("keeps its leaf") { commit(laptop, RosterOperationV1.RemoveDevice(phoneSlot)) }
+            // Other fields still change.
+            commit(laptop, RosterOperationV1.SetDevice(laptopEntry.copy(label = "Laptop")))
         }
 
     @Test
