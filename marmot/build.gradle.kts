@@ -1,5 +1,6 @@
 import com.vanniktech.maven.publish.KotlinMultiplatform
 import com.vanniktech.maven.publish.SourcesJar
+import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
@@ -47,11 +48,22 @@ kotlin {
         }
     }
 
-    // The same native targets as Quartz.
+    // The same native and web targets as Quartz and mls-kmp.
     iosArm64()
     iosSimulatorArm64()
     macosArm64()
     linuxX64()
+
+    js {
+        browser()
+        nodejs { testTask { useMocha { timeout = "10m" } } }
+    }
+
+    @OptIn(ExperimentalWasmDsl::class)
+    wasmJs {
+        browser()
+        nodejs()
+    }
 
     applyDefaultHierarchyTemplate()
 
@@ -68,6 +80,10 @@ kotlin {
         environment("TEST_RESOURCES_ROOT", resourcesRoot)
         // Propagates the variable into the iOS simulator.
         environment("SIMCTL_CHILD_TEST_RESOURCES_ROOT", resourcesRoot)
+    }
+
+    tasks.withType<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>().configureEach {
+        environment("TEST_RESOURCES_ROOT", resourcesRoot)
     }
 
     sourceSets {
@@ -144,7 +160,7 @@ mavenPublishing {
 
     pom {
         name = "Marmot: MLS group messaging over Nostr for Kotlin Multiplatform"
-        description = "Marmot protocol (MIP-00..05) on Quartz and mls-kmp for JVM, Android, iOS, macOS & Linux"
+        description = "Marmot protocol (MIP-00..05) on Quartz and mls-kmp for JVM, Android, iOS, macOS, Linux, JavaScript & Wasm"
         inceptionYear = "2026"
         url = "https://github.com/vitorpamplona/marmot-kmp/"
         licenses {
