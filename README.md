@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/github/license/vitorpamplona/marmot-kmp?labelColor=27303D&color=0877d2)](LICENSE)
 
 Marmot, MLS group messaging over Nostr, for Kotlin
-Multiplatform: JVM, Android, iOS, macOS and Linux. It implements MIP-00 to MIP-05 (KeyPackages,
+Multiplatform: JVM, Android, iOS, macOS, Linux, JavaScript and Wasm. It implements MIP-00 to MIP-05 (KeyPackages,
 groups, Welcomes, group messages, encrypted media, push notifications) and the current Marmot
 profile on top of [Quartz](https://github.com/vitorpamplona/quartz) and the RFC 9420 engine
 [mls-kmp](https://github.com/vitorpamplona/mls-kmp), and ships a headless client,
