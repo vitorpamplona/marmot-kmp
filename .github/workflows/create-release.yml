@@ -143,7 +143,7 @@ jobs:
             :marmot:compileAppleMainKotlinMetadata
 
       - name: Check
-        run: ./gradlew :marmot:jvmTest :marmot:linuxX64Test
+        run: ./gradlew :marmot:jvmTest :marmot:linuxX64Test :marmot:jsNodeTest :marmot:wasmJsNodeTest
 
       # Tag v1.2.3 publishes version 1.2.3.
       - name: Set version for tag

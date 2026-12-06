@@ -14,6 +14,8 @@ echo "Running test... "
 
 # Until the pinned Quartz release is on Maven Central, build against a checkout (../quartz).
 QUARTZ_ARGS=$(tools/ci/quartz-args.sh) || exit 1
+# The same for mls-kmp (../mls-kmp).
+MLS_KMP_ARGS=$(tools/ci/mls-kmp-args.sh) || exit 1
 
 # The same checks as CI's build job. The JVM tests compile shared code for the JVM only, where
 # java.util and java.io APIs still resolve; the metadata compiles reject them, so a break that only
@@ -27,7 +29,7 @@ TASKS=(
     :marmot-bench:compileKotlin
 )
 
-./gradlew $QUARTZ_ARGS "${TASKS[@]}" --quiet
+./gradlew $QUARTZ_ARGS $MLS_KMP_ARGS "${TASKS[@]}" --quiet
 
 status=$?
 
