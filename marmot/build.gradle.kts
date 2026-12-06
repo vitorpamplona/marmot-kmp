@@ -2,6 +2,7 @@ import com.vanniktech.maven.publish.KotlinMultiplatform
 import com.vanniktech.maven.publish.SourcesJar
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
 plugins {
@@ -68,7 +69,8 @@ kotlin {
     applyDefaultHierarchyTemplate()
 
     // Test vectors live in src/commonTest/resources. JVM tests read them from the classpath;
-    // native test binaries have none, so they resolve paths against this variable.
+    // native and Node.js test binaries have none, so they resolve paths against this variable
+    // (browser tests fetch them from Karma, karma.config.d/resources.js).
     val resourcesRoot = project.file("src/commonTest/resources").absolutePath
 
     tasks.withType<Test>().configureEach {
@@ -82,7 +84,7 @@ kotlin {
         environment("SIMCTL_CHILD_TEST_RESOURCES_ROOT", resourcesRoot)
     }
 
-    tasks.withType<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>().configureEach {
+    tasks.withType<KotlinJsTest>().configureEach {
         environment("TEST_RESOURCES_ROOT", resourcesRoot)
     }
 
