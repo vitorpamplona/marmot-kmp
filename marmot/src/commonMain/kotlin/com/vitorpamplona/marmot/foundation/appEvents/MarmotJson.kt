@@ -106,14 +106,22 @@ object MarmotJson {
             val ch = json[i]
             bytes +=
                 when {
-                    ch.code <= 0x7F -> 1
-                    ch.code <= 0x7FF -> 2
+                    ch.code <= 0x7F -> {
+                        1
+                    }
+
+                    ch.code <= 0x7FF -> {
+                        2
+                    }
+
                     ch.isHighSurrogate() && i + 1 < json.length && json[i + 1].isLowSurrogate() -> {
                         i++
                         4
                     }
 
-                    else -> 3
+                    else -> {
+                        3
+                    }
                 }
             if (bytes > MAX_INPUT_BYTES) return true
             i++
@@ -150,14 +158,20 @@ object MarmotJson {
                 return true
             }
             when (ch) {
-                '"' -> quote = ch
+                '"' -> {
+                    quote = ch
+                }
+
                 '{', '[' -> {
                     depth++
                     if (depth > MAX_JSON_DEPTH) return false
                     membersByDepth[depth] = 0
                 }
 
-                '}', ']' -> if (depth > 0) depth--
+                '}', ']' -> {
+                    if (depth > 0) depth--
+                }
+
                 ',' -> {
                     if (depth > 0) {
                         membersByDepth[depth]++
@@ -197,10 +211,22 @@ object MarmotJson {
                     if (depth == 1) expectingKey = true
                 }
 
-                '}' -> depth--
-                '[' -> depth++
-                ']' -> depth--
-                ',' -> if (depth == 1) expectingKey = true
+                '}' -> {
+                    depth--
+                }
+
+                '[' -> {
+                    depth++
+                }
+
+                ']' -> {
+                    depth--
+                }
+
+                ',' -> {
+                    if (depth == 1) expectingKey = true
+                }
+
                 '"' -> {
                     val end = endOfString(json, i)
                     if (depth == 1 && expectingKey) {
@@ -211,10 +237,11 @@ object MarmotJson {
                     i = end
                 }
 
-                else ->
+                else -> {
                     if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t' && ch != ':') {
                         expectingKey = false
                     }
+                }
             }
             i++
         }
@@ -249,18 +276,35 @@ object MarmotJson {
                 continue
             }
             when (val esc = raw[i + 1]) {
-                'n' -> sb.append('\n')
-                'r' -> sb.append('\r')
-                't' -> sb.append('\t')
-                'b' -> sb.append('\u0008')
-                'f' -> sb.append('\u000C')
+                'n' -> {
+                    sb.append('\n')
+                }
+
+                'r' -> {
+                    sb.append('\r')
+                }
+
+                't' -> {
+                    sb.append('\t')
+                }
+
+                'b' -> {
+                    sb.append('\u0008')
+                }
+
+                'f' -> {
+                    sb.append('\u000C')
+                }
+
                 'u' -> {
                     val hex = raw.substring(i + 2, minOf(i + 6, raw.length))
                     sb.append(hex.toInt(16).toChar())
                     i += 4
                 }
 
-                else -> sb.append(esc)
+                else -> {
+                    sb.append(esc)
+                }
             }
             i += 2
         }

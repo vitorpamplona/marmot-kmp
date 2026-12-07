@@ -159,13 +159,20 @@ data class MarmotGroupSnapshot(
          */
         private fun avatarFingerprint(avatar: MarmotGroupAvatar?): String =
             when (avatar) {
-                null -> ""
-                is MarmotGroupAvatar.Url -> "url:${avatar.avatar.url}"
-                is MarmotGroupAvatar.Blossom ->
+                null -> {
+                    ""
+                }
+
+                is MarmotGroupAvatar.Url -> {
+                    "url:${avatar.avatar.url}"
+                }
+
+                is MarmotGroupAvatar.Blossom -> {
                     "blossom:" +
                         avatar.image.imageHash
                             ?.toHexKey()
                             .orEmpty()
+                }
             }
     }
 }

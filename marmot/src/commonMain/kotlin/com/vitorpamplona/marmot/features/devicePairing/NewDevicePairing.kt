@@ -124,14 +124,29 @@ class NewDevicePairing private constructor(
         if (message.sessionId != sessionId) return Event.Ignored(PairingIgnoreReason.OTHER_SESSION)
         if (timedOut) return Event.Ended(PairingEndReason.Timeout, owedCancel.also { owedCancel = null })
         when (state) {
-            is State.Ended -> return Event.Ignored(PairingIgnoreReason.ENDED)
-            is State.Linked -> if (message !is PairingMessage.Cancel) return Event.Ignored(PairingIgnoreReason.WRONG_STEP)
+            is State.Ended -> {
+                return Event.Ignored(PairingIgnoreReason.ENDED)
+            }
+
+            is State.Linked -> {
+                if (message !is PairingMessage.Cancel) return Event.Ignored(PairingIgnoreReason.WRONG_STEP)
+            }
+
             else -> {}
         }
         return when (message) {
-            is PairingMessage.Request, is PairingMessage.Reveal -> Event.Ignored(PairingIgnoreReason.OWN_ROLE)
-            is PairingMessage.Answer -> onAnswer(message, now)
-            is PairingMessage.Confirm -> onConfirm(message)
+            is PairingMessage.Request, is PairingMessage.Reveal -> {
+                Event.Ignored(PairingIgnoreReason.OWN_ROLE)
+            }
+
+            is PairingMessage.Answer -> {
+                onAnswer(message, now)
+            }
+
+            is PairingMessage.Confirm -> {
+                onConfirm(message)
+            }
+
             is PairingMessage.Cancel -> {
                 // A Cancel ends the session and, before its Welcome joined, the confirmed link too.
                 val reason = PairingEndReason.Cancelled(message.reason)
@@ -205,7 +220,10 @@ class NewDevicePairing private constructor(
                 transition(State.Ended(PairingEndReason.UserCancelled))
                 cancelMessage(PairingEndReason.UserCancelled)
             }
-            else -> null
+
+            else -> {
+                null
+            }
         }
 
     /** Call on a timer: ends an expired session and returns the Cancel it owes. */
@@ -256,12 +274,17 @@ class NewDevicePairing private constructor(
     /** Moves to [next], wiping the secrets of the state it leaves. */
     private fun transition(next: State) {
         when (val s = state) {
-            is State.AwaitingAnswer -> if (next !is State.AwaitingAnswer) s.privateKey.fill(0)
-            is State.Comparing ->
+            is State.AwaitingAnswer -> {
+                if (next !is State.AwaitingAnswer) s.privateKey.fill(0)
+            }
+
+            is State.Comparing -> {
                 if (next !is State.Comparing) {
                     s.shared.fill(0)
                     s.sasBytes.fill(0)
                 }
+            }
+
             else -> {}
         }
         state = next

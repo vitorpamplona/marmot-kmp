@@ -987,12 +987,15 @@ class MarmotInboundProcessor(
                         // never touched until selection has decided.
                         currentEpoch != null && pubMsg.epoch < currentEpoch -> {
                             when (convergence.offerDivergent(groupId, mlsBytes, pubMsg.epoch)) {
-                                ConvergenceAdmission.ADMITTED ->
+                                ConvergenceAdmission.ADMITTED -> {
                                     GroupEventResult.CommitPending(groupId, pubMsg.epoch, forkDetected = true)
+                                }
 
                                 ConvergenceAdmission.DUPLICATE,
                                 ConvergenceAdmission.NOT_A_CANDIDATE,
-                                -> GroupEventResult.Duplicate(groupId)
+                                -> {
+                                    GroupEventResult.Duplicate(groupId)
+                                }
                             }
                         }
 

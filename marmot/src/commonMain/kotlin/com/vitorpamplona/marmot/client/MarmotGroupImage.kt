@@ -62,7 +62,7 @@ class MarmotGroupImage(
     /** The cipher that opens this blob, verifying [hash] first for [Scheme.CURRENT_PROFILE]. */
     fun cipher(): SymmetricCipher =
         when (scheme) {
-            Scheme.CURRENT_PROFILE ->
+            Scheme.CURRENT_PROFILE -> {
                 GroupBlossomImageCrypto.cipher(
                     GroupBlossomImageV1(
                         imageHash = hash.hexToByteArray(),
@@ -73,8 +73,11 @@ class MarmotGroupImage(
                         mediaType = mediaType,
                     ),
                 )
+            }
 
-            Scheme.MIP01 -> MarmotGroupImageCipher(key, nonce)
+            Scheme.MIP01 -> {
+                MarmotGroupImageCipher(key, nonce)
+            }
         }
 
     override fun equals(other: Any?): Boolean {

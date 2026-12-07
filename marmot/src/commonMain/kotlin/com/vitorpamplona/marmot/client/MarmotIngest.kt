@@ -298,24 +298,30 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             MarmotIngestResult.ProposalStaged(result.groupId, result.senderLeafIndex)
         }
 
-        is GroupEventResult.Duplicate -> MarmotIngestResult.Ignored("already merged")
+        is GroupEventResult.Duplicate -> {
+            MarmotIngestResult.Ignored("already merged")
+        }
 
         // Held, not dropped: a commit we cannot advance onto linearly is
         // candidate material for a convergence pass that has to settle before
         // it can be applied. Saying so matters — this is the one Ignored that
         // means "come back", and a client that never settles repeats it
         // forever while looking idle.
-        is GroupEventResult.CommitPending -> MarmotIngestResult.Ignored("commit held for convergence")
+        is GroupEventResult.CommitPending -> {
+            MarmotIngestResult.Ignored("commit held for convergence")
+        }
 
         // Decrypted only on a losing branch: real protocol input (it may have
         // witnessed for that branch), but never application output.
-        is GroupEventResult.AppMessageOnCandidateBranch ->
+        is GroupEventResult.AppMessageOnCandidateBranch -> {
             MarmotIngestResult.Ignored("app message on a candidate branch")
+        }
 
         // Disbanded or locally unrecoverable — refused before decryption, so
         // there is nothing to deliver and nothing to retain.
-        is GroupEventResult.RefusedByLifecycle ->
+        is GroupEventResult.RefusedByLifecycle -> {
             MarmotIngestResult.Ignored("refused by lifecycle ${result.lifecycle}")
+        }
 
         is GroupEventResult.UndecryptableOuterLayer -> {
             MarmotIngestResult.UndecryptableOuter(result.groupId, result.retainedEpochCount)

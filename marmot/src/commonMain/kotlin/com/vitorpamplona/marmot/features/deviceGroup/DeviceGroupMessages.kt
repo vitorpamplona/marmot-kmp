@@ -222,13 +222,22 @@ class SiblingWelcome(
         invitationGeneration?.let { require(isSlotHex(it)) { "invitation_generation is 32 bytes" } }
         inviter?.let { require(isSlotHex(it)) { "inviter is 32 bytes" } }
         when (version) {
-            1 -> require(invitationGeneration == null && inviter == null && !confirmed) { "version 1 forwards nothing" }
-            2 -> require(invitationGeneration != null && inviter == null && !confirmed) { "version 2 carries only a generation" }
+            1 -> {
+                require(invitationGeneration == null && inviter == null && !confirmed) { "version 1 forwards nothing" }
+            }
+
+            2 -> {
+                require(invitationGeneration != null && inviter == null && !confirmed) { "version 2 carries only a generation" }
+            }
+
             3 -> {
                 require(inviter != null || confirmed) { "version 3 forwards an inviter or a confirmation" }
                 require(!(confirmed && invitationGeneration != null)) { "a confirmed copy with a generation is settled by its decision" }
             }
-            else -> throw IllegalArgumentException("unknown sibling Welcome version $version")
+
+            else -> {
+                throw IllegalArgumentException("unknown sibling Welcome version $version")
+            }
         }
         require(relays.size in 1..MAX_RELAYS && relays.toSet().size == relays.size) { "a sibling Welcome lists 1 to $MAX_RELAYS distinct relays" }
         relays.forEach { NostrRoutingV1.requireValidRelayUrl(it) }
@@ -240,7 +249,10 @@ class SiblingWelcome(
         w.putBytes(from.hexToByteArray())
         w.putBytes(to.hexToByteArray())
         when (version) {
-            2 -> w.putBytes(invitationGeneration!!.hexToByteArray())
+            2 -> {
+                w.putBytes(invitationGeneration!!.hexToByteArray())
+            }
+
             3 -> {
                 putOptional32(w, invitationGeneration)
                 putOptional32(w, inviter)
@@ -304,7 +316,11 @@ class SiblingWelcome(
                 var confirmed = false
                 when (version) {
                     1 -> {}
-                    2 -> generation = r.readBytes(32).toHexKey()
+
+                    2 -> {
+                        generation = r.readBytes(32).toHexKey()
+                    }
+
                     3 -> {
                         generation = readOptional32(r)
                         inviter = readOptional32(r)
@@ -315,7 +331,10 @@ class SiblingWelcome(
                                 else -> throw IllegalArgumentException("confirmed must be 0 or 1")
                             }
                     }
-                    else -> throw IllegalArgumentException("unknown version")
+
+                    else -> {
+                        throw IllegalArgumentException("unknown version")
+                    }
                 }
                 val ref = r.readOpaqueVarInt().toHexKey()
                 val welcome = readMlsMessage(r, WireFormat.WELCOME)

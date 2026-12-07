@@ -361,15 +361,21 @@ object HistoryBundles {
                     stack.add(HashSet())
                     expectKey = true
                 }
+
                 '[' -> {
                     stack.add(null)
                     expectKey = false
                 }
+
                 '}', ']' -> {
                     if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
                     expectKey = false
                 }
-                ',' -> expectKey = stack.lastOrNull() != null
+
+                ',' -> {
+                    expectKey = stack.lastOrNull() != null
+                }
+
                 '"' -> {
                     val end = endOfString(text, i)
                     if (expectKey) {
@@ -380,7 +386,10 @@ object HistoryBundles {
                     }
                     i = end
                 }
-                else -> if (c == ':') expectKey = false
+
+                else -> {
+                    if (c == ':') expectKey = false
+                }
             }
             i++
         }

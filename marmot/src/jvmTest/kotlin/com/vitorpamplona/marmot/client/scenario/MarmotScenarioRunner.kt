@@ -239,33 +239,57 @@ class MarmotScenarioRunner(
     private suspend fun execute(step: ScenarioVector.Step) {
         when (step.type) {
             "create_group" -> createGroup(step)
+
             "invite_members" -> inviteMembers(step)
+
             "send_app_message" -> sendAppMessage(step)
+
             "deliver_all" -> deliverAll()
+
             "tick" -> step.strings("clients").ifEmpty { vector.clients }.forEach { tick(it) }
+
             "in_group" -> inGroup(step)
+
             "clear_events" -> clearEvents(step)
+
             "assert" -> assertPredicate(step)
+
             "update_group_data" -> updateGroupData(step)
+
             "remove_members" -> removeMembers(step)
+
             "omit_message" -> omitMessage(step)
+
             "duplicate_message" -> duplicateMessage(step)
+
             "reorder_messages" -> reorderMessages(step)
+
             "withhold_message" -> withholdMessage(step)
+
             "release_withheld" -> releaseWithheld(step)
+
             "restart_client" -> restartClient(step)
+
             "leave" -> leave(step)
+
             "set_account_devices_support" -> setAccountDevicesSupport(step)
+
             "self_update" -> selfUpdate(step)
+
             "require_account_devices" -> requireAccountDevices(step)
+
             "expect_require_account_devices_error" -> expectRequireAccountDevicesError(step)
+
             "remove_own_account_devices" -> removeOwnAccountDevices(step)
+
             // The publication's outcome was consumed when it was made; the step
             // itself carries no further state change.
             "acknowledge_outbound" -> Unit
+
             // Assertions the trace re-states; `verify()` checks them from the
             // expected observations, which is the same information.
             "observe", "observe_exact", "await_quiescence" -> Unit
+
             else -> throw UnsupportedScenarioStep(step.type)
         }
     }
@@ -325,7 +349,9 @@ class MarmotScenarioRunner(
                 }
             }
 
-            else -> throw UnsupportedScenarioStep("assert/${predicate.type}")
+            else -> {
+                throw UnsupportedScenarioStep("assert/${predicate.type}")
+            }
         }
     }
 
@@ -534,10 +560,14 @@ class MarmotScenarioRunner(
         selector.keys().forEach { key ->
             when (key) {
                 "sender" -> if (selector.string("sender") != queued.sender) return false
+
                 "class" -> if (selector.string("class") != queued.messageClass) return false
+
                 "publication" -> if (selector.string("publication") != queued.publication) return false
+
                 // Handled by the caller: it picks which of the matches to act on.
                 "occurrence" -> Unit
+
                 else -> throw UnsupportedScenarioStep("selector/$key")
             }
         }
@@ -669,16 +699,18 @@ class MarmotScenarioRunner(
 
         batch.forEach { event ->
             when (val result = client.manager.ingest(event)) {
-                is MarmotIngestResult.JoinedGroup ->
+                is MarmotIngestResult.JoinedGroup -> {
                     client.groups[labelByGroupId[result.nostrGroupId] ?: DEFAULT_GROUP] = result.nostrGroupId
+                }
 
-                is MarmotIngestResult.Message ->
+                is MarmotIngestResult.Message -> {
                     Event
                         .fromJsonOrNull(result.inner.innerEventJson)
                         ?.takeIf { it.kind == CHAT_KIND }
                         ?.let { client.received.add(it.content) }
+                }
 
-                else -> Unit
+                else -> {}
             }
         }
 

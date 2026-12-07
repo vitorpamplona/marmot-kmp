@@ -280,20 +280,42 @@ class MarmotAppEvent(
             sb.append('"')
             for (ch in value) {
                 when (ch) {
-                    '"' -> sb.append("\\\"")
-                    '\\' -> sb.append("\\\\")
-                    '\n' -> sb.append("\\n")
-                    '\r' -> sb.append("\\r")
-                    '\t' -> sb.append("\\t")
-                    '\u0008' -> sb.append("\\b")
-                    '\u000C' -> sb.append("\\f")
-                    else ->
+                    '"' -> {
+                        sb.append("\\\"")
+                    }
+
+                    '\\' -> {
+                        sb.append("\\\\")
+                    }
+
+                    '\n' -> {
+                        sb.append("\\n")
+                    }
+
+                    '\r' -> {
+                        sb.append("\\r")
+                    }
+
+                    '\t' -> {
+                        sb.append("\\t")
+                    }
+
+                    '\u0008' -> {
+                        sb.append("\\b")
+                    }
+
+                    '\u000C' -> {
+                        sb.append("\\f")
+                    }
+
+                    else -> {
                         if (ch < ' ') {
                             sb.append("\\u")
                             sb.append(ch.code.toString(16).padStart(4, '0'))
                         } else {
                             sb.append(ch)
                         }
+                    }
                 }
             }
             sb.append('"')

@@ -202,11 +202,13 @@ class ScenarioVector(
             outcomes.forEach { element ->
                 val obj = element as JsonObject
                 when ((obj["type"] as? JsonPrimitive)?.content) {
-                    "client_state" -> stated.add(observationOf(obj))
+                    "client_state" -> {
+                        stated.add(observationOf(obj))
+                    }
 
                     // A converged set states the same per-client facts for
                     // several clients at once.
-                    "clients_converged" ->
+                    "clients_converged" -> {
                         (obj["clients"] as? JsonArray).orEmpty().forEach { name ->
                             stated.add(
                                 Observation(
@@ -218,11 +220,12 @@ class ScenarioVector(
                                 ),
                             )
                         }
+                    }
 
                     // A profile assertion is per-client state like any other,
                     // just stated separately because it is about the group's
                     // metadata rather than its membership.
-                    "group_profile" ->
+                    "group_profile" -> {
                         stated.add(
                             Observation(
                                 client = obj.getValue("client").jsonPrimitive.content,
@@ -233,8 +236,9 @@ class ScenarioVector(
                                 groupDescription = (obj["description"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
                             ),
                         )
+                    }
 
-                    "pending_resolution" ->
+                    "pending_resolution" -> {
                         resolutions.add(
                             PendingResolution(
                                 client = obj.getValue("client").jsonPrimitive.content,
@@ -242,30 +246,35 @@ class ScenarioVector(
                                 resolution = obj.getValue("resolution").jsonPrimitive.content,
                             ),
                         )
+                    }
 
-                    "no_pending_work" ->
+                    "no_pending_work" -> {
                         (obj["clients"] as? JsonArray).orEmpty().forEach {
                             quiescent.add((it as JsonPrimitive).content)
                         }
+                    }
 
                     // A joiner may keep the Commit that made the epoch it
                     // joined at; nothing else may wait. Our joiner retains no
                     // such Commit, so it is held to plain quiescence.
-                    "no_pending_work_except_retained_join_commit" ->
+                    "no_pending_work_except_retained_join_commit" -> {
                         quiescent.add(obj.getValue("client").jsonPrimitive.content)
+                    }
 
-                    "account_devices_state" ->
+                    "account_devices_state" -> {
                         accountDevices.add(
                             AccountDevicesState(
                                 client = obj.getValue("client").jsonPrimitive.content,
                                 required = obj.getValue("required").jsonPrimitive.content == "true",
                             ),
                         )
+                    }
 
-                    "clients_exactly_equivalent" ->
+                    "clients_exactly_equivalent" -> {
                         equivalent.add((obj["clients"] as? JsonArray).orEmpty().map { (it as JsonPrimitive).content })
+                    }
 
-                    "expected_error" ->
+                    "expected_error" -> {
                         errors.add(
                             ExpectedError(
                                 stepIndex =
@@ -278,10 +287,11 @@ class ScenarioVector(
                                 error = obj.getValue("error").jsonPrimitive.content,
                             ),
                         )
+                    }
 
                     // Which rule decided is checked; a witness quorum the
                     // runner has no witnesses for is not.
-                    "convergence_decision" ->
+                    "convergence_decision" -> {
                         if (obj.containsKey("witness_quorum_met")) {
                             unmodelled.add(UnmodelledOutcome("convergence_decision"))
                         } else {
@@ -293,11 +303,13 @@ class ScenarioVector(
                                 ),
                             )
                         }
+                    }
 
-                    else ->
+                    else -> {
                         unmodelled.add(
                             UnmodelledOutcome((obj["type"] as? JsonPrimitive)?.content.orEmpty()),
                         )
+                    }
                 }
             }
 

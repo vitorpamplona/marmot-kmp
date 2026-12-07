@@ -770,8 +770,13 @@ class MarmotDeviceGroupManager internal constructor(
                         edits.remove(edit)
                         changed = true
                     }
+
                     id in edit.written -> {}
-                    id in edit.replaced -> if (entry.label != edit.label && again == null) again = edit to entry
+
+                    id in edit.replaced -> {
+                        if (entry.label != edit.label && again == null) again = edit to entry
+                    }
+
                     else -> {
                         edits.remove(edit)
                         changed = true
@@ -898,8 +903,14 @@ class MarmotDeviceGroupManager internal constructor(
         var event: OutboundGroupEvent? = null
         var canonical = true
         when {
-            m == null -> groupManager.installState(staged.nostrGroupId, staged.staged.pendingState)
-            staged.isFounding -> m.installDeviceGroupFounding(staged.nostrGroupId, staged.staged)
+            m == null -> {
+                groupManager.installState(staged.nostrGroupId, staged.staged.pendingState)
+            }
+
+            staged.isFounding -> {
+                m.installDeviceGroupFounding(staged.nostrGroupId, staged.staged)
+            }
+
             else -> {
                 event = m.publishDeviceGroupCommit(staged.nostrGroupId, staged.staged)
                 canonical = event != null
@@ -1243,15 +1254,42 @@ class MarmotDeviceGroupManager internal constructor(
             // A sender the current roster no longer lists as a device is dropped whatever its old tag said.
             if (roster.device(sender) == null) return@withLock
             when (event.kind) {
-                MarmotDeviceGroupKinds.HEARTBEAT -> onHeartbeat(sender, roster, event.createdAt, now)
-                MarmotDeviceGroupKinds.GAP_FILL_CLAIM -> onClaim(sender, event, now)
-                MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_REQUEST -> onKeyPackageRequest(sender, event, now)
-                MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_HAND_OFF -> onHandOff(sender, event, now)
-                MarmotDeviceGroupKinds.SIBLING_WELCOME -> onSiblingWelcome(sender, event)
-                MarmotDeviceGroupKinds.LINK_CHAT_INVENTORY -> onInventory(sender, roster, event, now)
-                SmallStateMessages.UPDATE_KIND -> onSmallStateUpdate(event)
-                SmallStateMessages.BROADCAST_REQUEST_KIND -> onBroadcastRequest(now)
-                HistoryDelivery.KIND -> onHistoryDelivery(sender, event, now)
+                MarmotDeviceGroupKinds.HEARTBEAT -> {
+                    onHeartbeat(sender, roster, event.createdAt, now)
+                }
+
+                MarmotDeviceGroupKinds.GAP_FILL_CLAIM -> {
+                    onClaim(sender, event, now)
+                }
+
+                MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_REQUEST -> {
+                    onKeyPackageRequest(sender, event, now)
+                }
+
+                MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_HAND_OFF -> {
+                    onHandOff(sender, event, now)
+                }
+
+                MarmotDeviceGroupKinds.SIBLING_WELCOME -> {
+                    onSiblingWelcome(sender, event)
+                }
+
+                MarmotDeviceGroupKinds.LINK_CHAT_INVENTORY -> {
+                    onInventory(sender, roster, event, now)
+                }
+
+                SmallStateMessages.UPDATE_KIND -> {
+                    onSmallStateUpdate(event)
+                }
+
+                SmallStateMessages.BROADCAST_REQUEST_KIND -> {
+                    onBroadcastRequest(now)
+                }
+
+                HistoryDelivery.KIND -> {
+                    onHistoryDelivery(sender, event, now)
+                }
+
                 else -> {}
             }
         }
@@ -1660,7 +1698,10 @@ class MarmotDeviceGroupManager internal constructor(
                 // The sibling's original generation, never one derived from this later Add.
                 sw.invitationGeneration?.let { onChatAdmitted(result.nostrGroupId, inheritedGeneration = it, founded = false) }
             }
-            else -> Log.w(TAG) { "sibling Welcome from ${sender.take(8)} did not join: $result" }
+
+            else -> {
+                Log.w(TAG) { "sibling Welcome from ${sender.take(8)} did not join: $result" }
+            }
         }
     }
 
@@ -2393,16 +2434,35 @@ class MarmotDeviceGroupManager internal constructor(
         val latest = publications.groupBy { it.slot }.mapValues { (_, p) -> p.maxOf { it.createdAt } }
         return latest.mapValues { (slot, createdAt) ->
             when {
-                slot == ownSlot -> SignInClass.OWN
-                roster?.device(slot) != null -> SignInClass.LINKED
-                roster?.rejectedSlot(slot)?.reason == RejectionReasonV1.NOT_ME || t.ownRejections.any { it.slot == slot } -> SignInClass.REJECTED
-                roster?.rejectedSlot(slot)?.reason == RejectionReasonV1.REMOVED -> SignInClass.REMOVED
-                t.removedSlots.any { it.slot == slot } ->
+                slot == ownSlot -> {
+                    SignInClass.OWN
+                }
+
+                roster?.device(slot) != null -> {
+                    SignInClass.LINKED
+                }
+
+                roster?.rejectedSlot(slot)?.reason == RejectionReasonV1.NOT_ME || t.ownRejections.any { it.slot == slot } -> {
+                    SignInClass.REJECTED
+                }
+
+                roster?.rejectedSlot(slot)?.reason == RejectionReasonV1.REMOVED -> {
+                    SignInClass.REMOVED
+                }
+
+                t.removedSlots.any { it.slot == slot } -> {
                     // A removed device comes back only in a new slot: a later publication in the old
                     // one is a new sign-in, whatever the first check saw.
                     if (t.removedSlots.any { it.slot == slot && createdAt <= it.time + DIRECTORY_SKEW_SECS }) SignInClass.REMOVED else SignInClass.NEW_SIGN_IN
-                first != null && slot in first -> SignInClass.ALREADY_SIGNED_IN
-                else -> SignInClass.NEW_SIGN_IN
+                }
+
+                first != null && slot in first -> {
+                    SignInClass.ALREADY_SIGNED_IN
+                }
+
+                else -> {
+                    SignInClass.NEW_SIGN_IN
+                }
             }
         }
     }

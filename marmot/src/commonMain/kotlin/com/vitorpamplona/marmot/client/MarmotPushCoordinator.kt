@@ -237,17 +237,21 @@ class MarmotPushCoordinator(
     ): Boolean =
         try {
             when (innerEvent.kind) {
-                TokenRequestEvent.KIND, TokenListEvent.KIND ->
+                TokenRequestEvent.KIND, TokenListEvent.KIND -> {
                     applyChange(nostrGroupId) { store, now, isMember ->
                         store.applyTokens(PushGossip.decodeTokens(innerEvent.content), now, isMember)
                     }
+                }
 
-                TokenRemovalEvent.KIND ->
+                TokenRemovalEvent.KIND -> {
                     applyChange(nostrGroupId) { store, now, isMember ->
                         store.applyRemovals(PushGossip.decodeRemovals(innerEvent.content), now, isMember)
                     }
+                }
 
-                else -> false
+                else -> {
+                    false
+                }
             }
         } catch (e: Exception) {
             // Push is advisory end to end: a surprise here must never reach the

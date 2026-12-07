@@ -114,6 +114,7 @@ sealed class SmallStateItem {
                     held as Read
                     compareValuesBy(candidate, held, { it.epoch }, { it.at }, { it.id }) > 0
                 }
+
                 is Versioned -> {
                     held as Versioned
                     when {
@@ -122,6 +123,7 @@ sealed class SmallStateItem {
                         else -> candidate.value < held.value
                     }
                 }
+
                 is Invite -> {
                     held as Invite
                     if (candidate.version != held.version) candidate.version > held.version else !candidate.accept && held.accept
@@ -217,6 +219,7 @@ object SmallStateMessages {
                 if (v.keys != setOf("epoch", "at", "id")) return null
                 SmallStateItem.Read(chat, num(v["epoch"]) ?: return null, num(v["at"]) ?: return null, hex(v["id"], 64) ?: return null)
             }
+
             "pin", "mute", "archive" -> {
                 if (o.keys != setOf("chat", "item", "value", "version", "change")) return null
                 val value = o["value"] as? JsonPrimitive ?: return null
@@ -227,6 +230,7 @@ object SmallStateMessages {
                 val version = num(o["version"])?.takeIf { it >= 1 } ?: return null
                 SmallStateItem.Versioned(chat, name, token, version, hex(o["change"], 32) ?: return null)
             }
+
             "invite" -> {
                 if (o.keys != setOf("chat", "item", "generation", "value", "version")) return null
                 val value = (o["value"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
@@ -234,7 +238,10 @@ object SmallStateMessages {
                 val version = num(o["version"])?.takeIf { it >= 1 } ?: return null
                 SmallStateItem.Invite(chat, hex(o["generation"], 64) ?: return null, value == "accept", version)
             }
-            else -> null
+
+            else -> {
+                null
+            }
         }
     }
 }

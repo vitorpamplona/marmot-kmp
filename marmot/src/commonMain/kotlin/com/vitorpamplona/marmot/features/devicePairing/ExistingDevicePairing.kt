@@ -80,12 +80,17 @@ class ExistingDevicePairing(
 
         fun moveTo(next: State) {
             when (val s = state) {
-                is State.Answered -> s.privateKey.fill(0)
-                is State.Comparing ->
+                is State.Answered -> {
+                    s.privateKey.fill(0)
+                }
+
+                is State.Comparing -> {
                     if (next !is State.Comparing) {
                         s.shared.fill(0)
                         s.sasBytes.fill(0)
                     }
+                }
+
                 else -> {}
             }
             state = next
@@ -175,16 +180,34 @@ class ExistingDevicePairing(
         if (sessionId in timedOut) return Event.Ended(sessionId, PairingEndReason.Timeout, takeOwedCancel(sessionId))
         val tracked = sessions[sessionId] ?: return Event.Ignored(PairingIgnoreReason.OTHER_SESSION)
         when (tracked.state) {
-            is State.Ended -> return Event.Ignored(PairingIgnoreReason.ENDED)
+            is State.Ended -> {
+                return Event.Ignored(PairingIgnoreReason.ENDED)
+            }
+
             // An existing device that confirmed the link ignores a later Cancel.
-            is State.Linked -> return Event.Ignored(PairingIgnoreReason.WRONG_STEP)
+            is State.Linked -> {
+                return Event.Ignored(PairingIgnoreReason.WRONG_STEP)
+            }
+
             else -> {}
         }
         return when (message) {
-            is PairingMessage.Request -> error("handled above")
-            is PairingMessage.Answer -> Event.Ignored(PairingIgnoreReason.OWN_ROLE)
-            is PairingMessage.Reveal -> onReveal(tracked, message)
-            is PairingMessage.Confirm -> onConfirm(tracked, message)
+            is PairingMessage.Request -> {
+                error("handled above")
+            }
+
+            is PairingMessage.Answer -> {
+                Event.Ignored(PairingIgnoreReason.OWN_ROLE)
+            }
+
+            is PairingMessage.Reveal -> {
+                onReveal(tracked, message)
+            }
+
+            is PairingMessage.Confirm -> {
+                onConfirm(tracked, message)
+            }
+
             is PairingMessage.Cancel -> {
                 val reason = PairingEndReason.Cancelled(message.reason)
                 tracked.moveTo(State.Ended(reason))
