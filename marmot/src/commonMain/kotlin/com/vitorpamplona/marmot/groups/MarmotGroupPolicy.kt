@@ -457,16 +457,21 @@ object MarmotGroupPolicy : MlsGroupPolicy {
 
         val adminSet =
             when (val operation = adminUpdate?.operation) {
-                is Proposal.AppDataUpdate.Operation.Update ->
+                is Proposal.AppDataUpdate.Operation.Update -> {
                     AdminPolicyV1.decode(operation.data).adminHexKeys.toSet()
+                }
 
                 // Removing the admin policy is never valid — it is the sole
                 // admin authority for the group's lifetime — so an empty set
                 // here trips the depletion check below, which is the outcome
                 // we want.
-                Proposal.AppDataUpdate.Operation.Remove -> emptySet()
+                Proposal.AppDataUpdate.Operation.Remove -> {
+                    emptySet()
+                }
 
-                null -> adminIdentitiesIn(extensionsAfterGce)
+                null -> {
+                    adminIdentitiesIn(extensionsAfterGce)
+                }
             }
         check(adminSet.isNotEmpty()) {
             "commit would leave the group with no admins (admin depletion)"

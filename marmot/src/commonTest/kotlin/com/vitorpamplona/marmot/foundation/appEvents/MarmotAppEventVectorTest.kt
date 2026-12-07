@@ -292,13 +292,31 @@ class MarmotAppEventVectorTest {
                         else -> {
                             fun target(key: String) = event(spec[key]!!)
                             when (spec.str("op")) {
-                                "text" -> manager.buildTextRumor(spec.str("text")!!, mentions = (spec["mentions"] as? JsonArray ?: JsonArray(emptyList())).map { PTag(it.jsonPrimitive.content) })
-                                "reply" -> target("target").let { manager.buildTextRumor(spec.str("text")!!, it.id, it.pubKey) }
-                                "react" -> manager.buildReactionRumor(target("target"), spec.str("reaction")!!)
-                                "edit" -> manager.buildMessageEditRumor(spec.str("target_id")!!, spec.str("text")!!)
-                                "delete" -> manager.buildDeletionRumor(spec["targets"]!!.jsonArray.map(::event))
-                                "remove" -> manager.buildAdminDeletionRumor(spec.str("target_id")!!)
-                                "poll" ->
+                                "text" -> {
+                                    manager.buildTextRumor(spec.str("text")!!, mentions = (spec["mentions"] as? JsonArray ?: JsonArray(emptyList())).map { PTag(it.jsonPrimitive.content) })
+                                }
+
+                                "reply" -> {
+                                    target("target").let { manager.buildTextRumor(spec.str("text")!!, it.id, it.pubKey) }
+                                }
+
+                                "react" -> {
+                                    manager.buildReactionRumor(target("target"), spec.str("reaction")!!)
+                                }
+
+                                "edit" -> {
+                                    manager.buildMessageEditRumor(spec.str("target_id")!!, spec.str("text")!!)
+                                }
+
+                                "delete" -> {
+                                    manager.buildDeletionRumor(spec["targets"]!!.jsonArray.map(::event))
+                                }
+
+                                "remove" -> {
+                                    manager.buildAdminDeletionRumor(spec.str("target_id")!!)
+                                }
+
+                                "poll" -> {
                                     MarmotPolls.pollRumor(
                                         author = manager.signer.pubKey,
                                         question = spec.str("question")!!,
@@ -307,14 +325,20 @@ class MarmotAppEventVectorTest {
                                         endsAt = spec["ends_at"]?.jsonPrimitive?.long,
                                         createdAt = recorded.createdAt,
                                     )
-                                "vote" ->
+                                }
+
+                                "vote" -> {
                                     MarmotPolls.voteRumor(
                                         author = manager.signer.pubKey,
                                         poll = byId.getValue(target("poll").id),
                                         optionIds = spec["option_ids"]!!.jsonArray.map { it.jsonPrimitive.content },
                                         createdAt = recorded.createdAt,
                                     )
-                                else -> fail("$name: unknown builder ${spec.str("op")}")
+                                }
+
+                                else -> {
+                                    fail("$name: unknown builder ${spec.str("op")}")
+                                }
                             }
                         }
                     }

@@ -86,6 +86,8 @@ checked against MDK, the reference implementation (<https://github.com/marmot-pr
   breaks every device that already wrote it.
 - JVM target is 21, Quartz's: a library can't target a lower JVM than its dependencies. Releases
   follow semantic versioning, and Amethyst pins a version.
+- Compiler warnings are errors in every compilation (`warningsAsErrors`, on by default and in the
+  pre-push hook); `-PwarningsAsErrors=false` turns it off locally while iterating.
 - Commits: conventional commits (`feat:`, `fix:`, …). Never `--no-verify`.
 
 ## Verify, don't guess

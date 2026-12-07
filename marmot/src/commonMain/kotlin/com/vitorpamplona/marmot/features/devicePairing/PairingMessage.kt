@@ -140,16 +140,29 @@ sealed class PairingMessage {
 
     fun content(): String =
         when (this) {
-            is Request -> """{"v":1,"session":"$sessionId","key_package_event":"$keyPackageEventId","key_package_ref":"$keyPackageRef","commitment":"$commitment"}"""
-            is Answer -> """{"v":1,"session":"$sessionId","slot":"$slot","key":"$key"}"""
-            is Reveal -> """{"v":1,"session":"$sessionId","answer_slot":"$answerSlot","key":"$key"}"""
-            is Confirm ->
+            is Request -> {
+                """{"v":1,"session":"$sessionId","key_package_event":"$keyPackageEventId","key_package_ref":"$keyPackageRef","commitment":"$commitment"}"""
+            }
+
+            is Answer -> {
+                """{"v":1,"session":"$sessionId","slot":"$slot","key":"$key"}"""
+            }
+
+            is Reveal -> {
+                """{"v":1,"session":"$sessionId","answer_slot":"$answerSlot","key":"$key"}"""
+            }
+
+            is Confirm -> {
                 if (fromExistingDevice) {
                     """{"v":1,"session":"$sessionId","from":"existing_device","device_group":"$deviceGroup","signature_key":"$signatureKey","mac":"$mac"}"""
                 } else {
                     """{"v":1,"session":"$sessionId","from":"new_device","mac":"$mac"}"""
                 }
-            is Cancel -> """{"v":1,"session":"$sessionId","reason":"${reason.token}"}"""
+            }
+
+            is Cancel -> {
+                """{"v":1,"session":"$sessionId","reason":"${reason.token}"}"""
+            }
         }
 
     companion object {
@@ -207,27 +220,35 @@ sealed class PairingMessage {
                     members("session", "key_package_event", "key_package_ref", "commitment")
                     Request(hex32("session"), hex32("key_package_event"), hex("key_package_ref", 1, KEY_PACKAGE_REF_MAX_BYTES), hex32("commitment"))
                 }
+
                 MarmotDevicePairingKinds.ANSWER -> {
                     members("session", "slot", "key")
                     Answer(hex32("session"), hex32("slot"), hex32("key"))
                 }
+
                 MarmotDevicePairingKinds.REVEAL -> {
                     members("session", "answer_slot", "key")
                     Reveal(hex32("session"), hex32("answer_slot"), hex32("key"))
                 }
+
                 MarmotDevicePairingKinds.CONFIRM -> {
                     when (str("from")) {
                         "new_device" -> {
                             members("session", "from", "mac")
                             Confirm(hex32("session"), false, null, null, hex32("mac"))
                         }
+
                         "existing_device" -> {
                             members("session", "from", "device_group", "signature_key", "mac")
                             Confirm(hex32("session"), true, hex("device_group", 1, GROUP_ID_MAX_BYTES), hex("signature_key", 1, SIGNATURE_KEY_MAX_BYTES), hex32("mac"))
                         }
-                        else -> malformed()
+
+                        else -> {
+                            malformed()
+                        }
                     }
                 }
+
                 else -> {
                     members("session", "reason")
                     Cancel(hex32("session"), CancelReason.parse(str("reason")) ?: malformed())

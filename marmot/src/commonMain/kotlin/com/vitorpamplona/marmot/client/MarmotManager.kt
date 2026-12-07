@@ -1771,15 +1771,19 @@ class MarmotManager(
         ignoringGate: LocalOutboundGate? = null,
     ) {
         when (val state = lifecycle(nostrGroupId)) {
-            GroupLifecycleState.DISBANDED ->
+            GroupLifecycleState.DISBANDED -> {
                 throw IllegalStateException("Group $nostrGroupId is disbanded; cannot $what")
+            }
 
-            GroupLifecycleState.UNRECOVERABLE ->
+            GroupLifecycleState.UNRECOVERABLE -> {
                 throw IllegalStateException(
                     "Group $nostrGroupId is unrecoverable locally; repair, restore or rejoin before you $what",
                 )
+            }
 
-            else -> Log.d("MarmotManager") { "$what allowed for ${nostrGroupId.take(8)}… in $state" }
+            else -> {
+                Log.d("MarmotManager") { "$what allowed for ${nostrGroupId.take(8)}… in $state" }
+            }
         }
 
         // A durable gate blocks outbound work without being a lifecycle state:
@@ -1793,14 +1797,17 @@ class MarmotManager(
         if (gate != null && gate != ignoringGate && gate.blocksOutbound) {
             throw IllegalStateException(
                 when (gate) {
-                    LocalOutboundGate.DISBANDING ->
+                    LocalOutboundGate.DISBANDING -> {
                         "Group $nostrGroupId is being disbanded; cannot $what until that resolves"
+                    }
 
-                    LocalOutboundGate.LEAVING ->
+                    LocalOutboundGate.LEAVING -> {
                         "You are leaving group $nostrGroupId; cannot $what"
+                    }
 
-                    LocalOutboundGate.REMOVED ->
+                    LocalOutboundGate.REMOVED -> {
                         "You are no longer a member of group $nostrGroupId; cannot $what"
+                    }
                 },
             )
         }
@@ -2852,19 +2859,23 @@ class MarmotManager(
             relays = state.routing?.relays ?: legacy?.relays.orEmpty(),
             image =
                 when {
-                    image?.imageHash != null ->
+                    image?.imageHash != null -> {
                         MarmotGroupImage(
-                            hash = image.imageHash!!.toHexKey(),
+                            hash = image.imageHash.toHexKey(),
                             key = image.imageKey!!,
                             nonce = image.imageNonce!!,
                             scheme = MarmotGroupImage.Scheme.CURRENT_PROFILE,
                             mediaType = image.mediaType,
                         )
+                    }
 
-                    legacy?.hasImage() == true ->
+                    legacy?.hasImage() == true -> {
                         MarmotGroupImage(legacy.imageHash!!, legacy.imageKey!!, legacy.imageNonce!!, MarmotGroupImage.Scheme.MIP01)
+                    }
 
-                    else -> null
+                    else -> {
+                        null
+                    }
                 },
             avatarUrl = state.avatarUrl?.takeIf { !it.isAbsent },
             isCurrentProfile = state.isCurrentProfile,
@@ -3272,7 +3283,7 @@ class MarmotManager(
                     legacy.withoutImage()
                 } else {
                     legacy.withImage(
-                        image.imageHash!!.toHexKey(),
+                        image.imageHash.toHexKey(),
                         image.imageKey!!,
                         image.imageNonce!!,
                         image.imageUploadKey!!,

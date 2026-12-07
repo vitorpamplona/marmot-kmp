@@ -403,12 +403,8 @@ class MarmotInboundProcessor(
                 processedMessageIds.add(idToRemember)
                 // Trim the set if it exceeds the max size
                 if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                    val iterator = processedMessageIds.iterator()
                     val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                    repeat(toRemove) {
-                        iterator.next()
-                        iterator.remove()
-                    }
+                    repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
                 }
             }
         }
@@ -593,12 +589,8 @@ class MarmotInboundProcessor(
         processedIdsMutex.withLock {
             processedMessageIds.add(marmotMessageId)
             if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                val iterator = processedMessageIds.iterator()
                 val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                repeat(toRemove) {
-                    iterator.next()
-                    iterator.remove()
-                }
+                repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
             }
         }
     }
@@ -995,12 +987,15 @@ class MarmotInboundProcessor(
                         // never touched until selection has decided.
                         currentEpoch != null && pubMsg.epoch < currentEpoch -> {
                             when (convergence.offerDivergent(groupId, mlsBytes, pubMsg.epoch)) {
-                                ConvergenceAdmission.ADMITTED ->
+                                ConvergenceAdmission.ADMITTED -> {
                                     GroupEventResult.CommitPending(groupId, pubMsg.epoch, forkDetected = true)
+                                }
 
                                 ConvergenceAdmission.DUPLICATE,
                                 ConvergenceAdmission.NOT_A_CANDIDATE,
-                                -> GroupEventResult.Duplicate(groupId)
+                                -> {
+                                    GroupEventResult.Duplicate(groupId)
+                                }
                             }
                         }
 

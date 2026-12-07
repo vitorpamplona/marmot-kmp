@@ -29,7 +29,8 @@ TASKS=(
     :marmot-bench:compileKotlin
 )
 
-./gradlew $QUARTZ_ARGS $MLS_KMP_ARGS "${TASKS[@]}" --quiet
+# Warnings are errors; explicit here so ~/.gradle/gradle.properties cannot turn it off.
+./gradlew $QUARTZ_ARGS $MLS_KMP_ARGS -PwarningsAsErrors=true "${TASKS[@]}" --quiet
 
 status=$?
 

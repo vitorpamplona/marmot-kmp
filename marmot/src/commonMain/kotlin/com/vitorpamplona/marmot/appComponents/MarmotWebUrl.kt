@@ -196,10 +196,17 @@ object MarmotWebUrl {
         if (part.isEmpty()) return null
         val value =
             when {
-                part.startsWith("0x") || part.startsWith("0X") ->
+                part.startsWith("0x") || part.startsWith("0X") -> {
                     part.substring(2).takeIf { it.isNotEmpty() }?.toLongOrNull(16)
-                part.length > 1 && part[0] == '0' -> part.substring(1).toLongOrNull(8)
-                else -> part.toLongOrNull(10)
+                }
+
+                part.length > 1 && part[0] == '0' -> {
+                    part.substring(1).toLongOrNull(8)
+                }
+
+                else -> {
+                    part.toLongOrNull(10)
+                }
             }
         return value?.takeIf { it in 0..0xFFFFFFFFL }
     }
@@ -264,10 +271,13 @@ object MarmotWebUrl {
         return when {
             // Unique-local fc00::/7.
             first == 0xFC || first == 0xFD -> true
+
             // Link-local fe80::/10 — the top two bits of the second byte.
             first == 0xFE && (second and 0xC0) == 0x80 -> true
+
             // Multicast ff00::/8.
             first == 0xFF -> true
+
             else -> false
         }
     }
@@ -385,9 +395,13 @@ object MarmotWebUrl {
                     if (isLast) out.add("")
                 }
 
-                isSingleDot(segment) -> if (isLast) out.add("")
+                isSingleDot(segment) -> {
+                    if (isLast) out.add("")
+                }
 
-                else -> out.add(percentEncode(segment, PATH_KEEP))
+                else -> {
+                    out.add(percentEncode(segment, PATH_KEEP))
+                }
             }
         }
         return "/" + out.joinToString("/")

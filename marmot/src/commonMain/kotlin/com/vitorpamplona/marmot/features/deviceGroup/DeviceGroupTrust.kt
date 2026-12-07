@@ -273,12 +273,18 @@ data class DeviceGroupTrust(
             val seed = readOptionalVar(r)
             val pending =
                 when (r.readUint8()) {
-                    0 -> null
+                    0 -> {
+                        null
+                    }
+
                     1 -> {
                         val f = List(6) { r.readOpaqueVarInt().toHexKey() }
                         PendingLink(ConfirmedLink(f[0], f[1], f[2], f[3], f[4], f[5]), r.readUint64())
                     }
-                    else -> throw IllegalArgumentException("invalid presence byte")
+
+                    else -> {
+                        throw IllegalArgumentException("invalid presence byte")
+                    }
                 }
             val linkedRef = readOptionalVar(r)
             val unlinked =
@@ -304,14 +310,20 @@ data class DeviceGroupTrust(
             val removed = readSlotTimes(r)
             val first =
                 when (r.readUint8()) {
-                    0 -> null
+                    0 -> {
+                        null
+                    }
+
                     1 -> {
                         val fr = TlsReader(r.readOpaqueVarInt())
                         val out = ArrayList<HexKey>()
                         while (fr.hasRemaining) out.add(fr.readBytes(32).toHexKey())
                         out
                     }
-                    else -> throw IllegalArgumentException("invalid presence byte")
+
+                    else -> {
+                        throw IllegalArgumentException("invalid presence byte")
+                    }
                 }
             val rejections = readSlotTimes(r)
             var move: Move? = null

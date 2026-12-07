@@ -172,7 +172,7 @@ class MarmotPublishDurabilityTest {
 
             // The publish is refused, so the group must NOT move and the
             // obligation must remain on disk.
-            runCatching {
+            try {
                 first.addMember(
                     nostrGroupId = groupId,
                     memberPubKey = bob.pubKey.toHexKey(),
@@ -180,6 +180,7 @@ class MarmotPublishDurabilityTest {
                     keyPackageEventId = "d".repeat(64),
                     relays = listOf(relay),
                 )
+            } catch (_: Throwable) {
             }
             assertEquals(GroupLifecycleState.PENDING_PUBLISH, first.lifecycle(groupId))
             assertEquals(1L, first.groupManager.getGroup(groupId)!!.epoch, "the founding add stands; the refused one did not apply")
@@ -244,7 +245,10 @@ class MarmotPublishDurabilityTest {
             )
 
             // A commit the relay never acknowledged: the group is held.
-            runCatching { manager.setGroupProfile(groupId, "first try", "", listOf(relay)) }
+            try {
+                manager.setGroupProfile(groupId, "first try", "", listOf(relay))
+            } catch (_: Throwable) {
+            }
             assertEquals(GroupLifecycleState.PENDING_PUBLISH, manager.lifecycle(groupId))
 
             // The relay is back. Without a restart, the next commit must clear
@@ -301,7 +305,7 @@ class MarmotPublishDurabilityTest {
                 first.groupManager
                     .getGroup(groupId)!!
                     .createKeyPackage(carol.pubKey, ByteArray(0))
-            runCatching {
+            try {
                 first.addMember(
                     nostrGroupId = groupId,
                     memberPubKey = carol.pubKey.toHexKey(),
@@ -309,6 +313,7 @@ class MarmotPublishDurabilityTest {
                     keyPackageEventId = "e".repeat(64),
                     relays = listOf(relay),
                 )
+            } catch (_: Throwable) {
             }
 
             val second = manager(signer, store, obligations, publisher)

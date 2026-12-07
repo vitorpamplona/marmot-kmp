@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.tasks.Kotlin2JsCompile
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile
 
 plugins {
@@ -19,7 +20,7 @@ allprojects {
 
             // Same ktlint and header as Quartz and Amethyst, so a file moved
             // between the repos formats identically on every side.
-            ktlint("1.7.1")
+            ktlint("1.8.0")
             licenseHeaderFile(
                 rootProject.file("spotless/copyright.kt"),
                 "@file:|package|import|class|object|sealed|open|interface|abstract ",
@@ -50,6 +51,16 @@ tasks.register<Copy>("installGitHook") {
     from("git-hooks/pre-push")
     into(".git/hooks")
     filePermissions { unix("rwxrwxrwx") }
+}
+
+// Compiler warnings are errors in every compilation (main and test, every target), so the
+// pre-push hook, CI and local builds share the same compiler args. -PwarningsAsErrors=false turns
+// it off locally while iterating.
+val warningsAsErrors = providers.gradleProperty("warningsAsErrors").map { it.toBoolean() }.orElse(true)
+subprojects {
+    tasks.withType<KotlinCompilationTask<*>>().configureEach {
+        compilerOptions.allWarningsAsErrors.set(warningsAsErrors)
+    }
 }
 
 // Kotlin/Native and Kotlin/JS klibs record the path of every source file. Recording it relative to

@@ -318,7 +318,7 @@ object HistoryBundles {
             if (MarmotDeviceGroupKinds.isDeviceGroupKind(event.kind)) continue
             // An attachment key that names none of the event's media references is dropped alone.
             val references = if (keys.isEmpty()) emptySet() else mediaReferences(event).map { it.ciphertextSha256.toHexKey() }.toSet()
-            kept.add(HistoryEvent(event, epoch, retention, (grant as? JsonPrimitive)?.content?.toBooleanStrictOrNull(), keys.filter { it.ciphertextSha256 in references }))
+            kept.add(HistoryEvent(event, epoch, retention, grant?.content?.toBooleanStrictOrNull(), keys.filter { it.ciphertextSha256 in references }))
         }
         return Parsed(bundleChat, from, to, kept)
     }
@@ -361,15 +361,21 @@ object HistoryBundles {
                     stack.add(HashSet())
                     expectKey = true
                 }
+
                 '[' -> {
                     stack.add(null)
                     expectKey = false
                 }
+
                 '}', ']' -> {
                     if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
                     expectKey = false
                 }
-                ',' -> expectKey = stack.lastOrNull() != null
+
+                ',' -> {
+                    expectKey = stack.lastOrNull() != null
+                }
+
                 '"' -> {
                     val end = endOfString(text, i)
                     if (expectKey) {
@@ -380,7 +386,10 @@ object HistoryBundles {
                     }
                     i = end
                 }
-                else -> if (c == ':') expectKey = false
+
+                else -> {
+                    if (c == ':') expectKey = false
+                }
             }
             i++
         }
