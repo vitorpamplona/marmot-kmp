@@ -64,7 +64,7 @@ class LargeWelcomeNip44FixtureTest {
             assertEquals(field("rumor_id").jsonPrimitive.content, rumor.id)
             assertEquals(field("rumor_kind").jsonPrimitive.content.toInt(), rumor.kind)
             assertEquals(field("key_package_event_id").jsonPrimitive.content, rumor.keyPackageEventId())
-            assertEquals(field("relays").jsonArray.map { it.jsonPrimitive.content }, rumor.relays()?.map { it.url.removeSuffix("/") })
+            assertEquals(field("relays").jsonArray.map { it.jsonPrimitive.content }, rumor.allRelays()?.map { it.url.removeSuffix("/") })
 
             val welcome = Base64.decode(rumor.welcomeBase64())
             assertEquals(field("welcome_len").jsonPrimitive.content.toInt(), welcome.size)

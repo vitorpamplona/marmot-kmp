@@ -403,12 +403,8 @@ class MarmotInboundProcessor(
                 processedMessageIds.add(idToRemember)
                 // Trim the set if it exceeds the max size
                 if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                    val iterator = processedMessageIds.iterator()
                     val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                    repeat(toRemove) {
-                        iterator.next()
-                        iterator.remove()
-                    }
+                    repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
                 }
             }
         }
@@ -593,12 +589,8 @@ class MarmotInboundProcessor(
         processedIdsMutex.withLock {
             processedMessageIds.add(marmotMessageId)
             if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                val iterator = processedMessageIds.iterator()
                 val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                repeat(toRemove) {
-                    iterator.next()
-                    iterator.remove()
-                }
+                repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
             }
         }
     }

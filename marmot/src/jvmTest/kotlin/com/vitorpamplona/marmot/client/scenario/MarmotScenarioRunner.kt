@@ -709,7 +709,10 @@ class MarmotScenarioRunner(
                     ?.adminPubkeys
                     .orEmpty()
             if (client.signer.pubKey in admins) {
-                runCatching { client.manager.commitPendingProposals(groupId, emptyList()) }
+                try {
+                    client.manager.commitPendingProposals(groupId, emptyList())
+                } catch (_: Throwable) {
+                }
             }
         }
 

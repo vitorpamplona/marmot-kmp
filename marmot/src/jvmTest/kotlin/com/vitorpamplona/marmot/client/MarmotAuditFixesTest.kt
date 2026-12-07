@@ -25,7 +25,6 @@ import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
-import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -101,7 +100,7 @@ class MarmotAuditFixesTest {
                 val message =
                     alice.manager
                         .buildTextMessage(nostrGroupId, "once $round")
-                        .outbound.signedEvent as GroupEvent
+                        .outbound.signedEvent
 
                 val results =
                     (1..2)
@@ -174,7 +173,7 @@ class MarmotAuditFixesTest {
             val bob = Member()
             alice.createGroup()
             val (_, bobWelcome) = alice.manager.addMember(nostrGroupId, bob.keyPackage(), emptyList())
-            val welcome = assertIs<WelcomeEvent>((bobWelcome!!.giftWrapEvent as GiftWrapEvent).unwrapAndUnsealOrNull(bob.signer))
+            val welcome = assertIs<WelcomeEvent>(bobWelcome!!.giftWrapEvent.unwrapAndUnsealOrNull(bob.signer))
 
             // The same Welcome, wrapped straight to Bob with no seal: nobody signed for it.
             val unsealed = GiftWrapEvent.create(welcome, bob.signer.pubKey)

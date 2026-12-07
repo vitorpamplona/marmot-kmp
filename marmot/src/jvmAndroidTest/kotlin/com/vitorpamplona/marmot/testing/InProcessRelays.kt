@@ -89,7 +89,12 @@ class InProcessRelays(
      */
     override fun close() {
         closed = true
-        relays.values.forEach { runCatching { it.close() } }
+        relays.values.forEach {
+            try {
+                it.close()
+            } catch (_: Throwable) {
+            }
+        }
         relays.clear()
     }
 

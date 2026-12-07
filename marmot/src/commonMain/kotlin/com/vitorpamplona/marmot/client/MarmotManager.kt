@@ -2854,7 +2854,7 @@ class MarmotManager(
                 when {
                     image?.imageHash != null ->
                         MarmotGroupImage(
-                            hash = image.imageHash!!.toHexKey(),
+                            hash = image.imageHash.toHexKey(),
                             key = image.imageKey!!,
                             nonce = image.imageNonce!!,
                             scheme = MarmotGroupImage.Scheme.CURRENT_PROFILE,
@@ -3272,7 +3272,7 @@ class MarmotManager(
                     legacy.withoutImage()
                 } else {
                     legacy.withImage(
-                        image.imageHash!!.toHexKey(),
+                        image.imageHash.toHexKey(),
                         image.imageKey!!,
                         image.imageNonce!!,
                         image.imageUploadKey!!,
