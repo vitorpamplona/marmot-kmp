@@ -34,7 +34,16 @@ enum class MarmotSystemType(
     ADMIN_REMOVED("admin_removed", "Admin removed"),
     GROUP_RENAMED("group_renamed", "Group renamed"),
     GROUP_AVATAR_CHANGED("group_avatar_changed", "Group avatar changed"),
+
+    /** The retention component (`0x8005`) changed: MDK's name and text for it. */
+    DISAPPEARING_TIMER_CHANGED("disappearing_timer_changed", "Disappearing timer changed"),
     GROUP_DISBANDED("group_disbanded", "Group disbanded"),
+
+    /**
+     * The group profile's description changed. Not in MDK's registry (MDK writes no row for it),
+     * so only marmot-kmp clients derive it; rows are local derivations, so no peer has to read it.
+     */
+    GROUP_DESCRIPTION_CHANGED("group_description_changed", "Group description changed"),
     ;
 
     companion object {
@@ -67,6 +76,10 @@ class MarmotSystemEvent(
     val name: String? = null,
     /** Human-readable fallback. Clients SHOULD render from the structured fields instead. */
     val text: String = systemType.defaultText,
+    /** The duration before, in seconds (0 = off), for [MarmotSystemType.DISAPPEARING_TIMER_CHANGED]. */
+    val oldRetentionSeconds: Long? = null,
+    /** The duration after, in seconds (0 = off), for [MarmotSystemType.DISAPPEARING_TIMER_CHANGED]. */
+    val newRetentionSeconds: Long? = null,
 ) {
     /**
      * The `content` JSON.
@@ -97,6 +110,17 @@ class MarmotSystemEvent(
             if (!first) sb.append(',')
             sb.append("\"name\":")
             appendJsonString(sb, it)
+            first = false
+        }
+        // MDK's keys and units: seconds as a JSON number, 0 when disabled.
+        oldRetentionSeconds?.let {
+            if (!first) sb.append(',')
+            sb.append("\"old_retention_seconds\":").append(it)
+            first = false
+        }
+        newRetentionSeconds?.let {
+            if (!first) sb.append(',')
+            sb.append("\"new_retention_seconds\":").append(it)
         }
         sb.append("}}")
         return sb.toString()
@@ -148,6 +172,8 @@ class MarmotSystemEvent(
                     subject = data?.takeIf { it.containsKey("subject") }?.string("subject"),
                     name = data?.takeIf { it.containsKey("name") }?.string("name"),
                     text = if (obj.containsKey("text")) obj.string("text") else type.defaultText,
+                    oldRetentionSeconds = data?.takeIf { it.containsKey("old_retention_seconds") }?.long("old_retention_seconds"),
+                    newRetentionSeconds = data?.takeIf { it.containsKey("new_retention_seconds") }?.long("new_retention_seconds"),
                 )
             } catch (_: Exception) {
                 null

@@ -101,6 +101,12 @@ sealed class GroupEventResult {
          * Commit whose pre-state was not at hand.
          */
         val departedBySelfRemove: Set<HexKey> = emptySet(),
+        /**
+         * The account that committed it: the BasicCredential identity its sender leaf held in the
+         * epoch the Commit was sent in. Null when that leaf has no Basic credential, or the commit
+         * reached us by a path that did not read it (a convergence replay).
+         */
+        val committer: HexKey? = null,
     ) : GroupEventResult()
 
     /**
@@ -1207,9 +1213,15 @@ class MarmotInboundProcessor(
                         else -> {
                             // Read before the Commit merges: the pool is empty after.
                             val leavers = groupManager.snapshot(groupId)?.let(::selfRemoveSenders).orEmpty()
-                            val decrypted = groupManager.decrypt(groupId, mlsBytes)
+                            val attributed = groupManager.decryptAndAttribute(groupId, mlsBytes)
+                            val decrypted = attributed.message
                             if (decrypted.contentType == ContentType.COMMIT) {
-                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0, leavers)
+                                GroupEventResult.CommitProcessed(
+                                    groupId,
+                                    groupManager.currentEpoch(groupId) ?: 0,
+                                    leavers,
+                                    committer = attributed.senderIdentityHex,
+                                )
                             } else {
                                 GroupEventResult.Error(
                                     groupId,
@@ -1291,6 +1303,10 @@ class MarmotInboundProcessor(
                                 // the race would have nothing to replay on and
                                 // could never be reconsidered.
                                 val preState = groupManager.snapshot(groupId)
+                                // The committer's leaf, read in the epoch it committed in: a
+                                // Commit cannot remove its own sender, but read before the merge
+                                // anyway, as everything else about the pre-state is.
+                                val committer = groupManager.memberIdentityHex(groupId, pubMsg.sender.leafIndex)
                                 groupManager.processCommit(
                                     nostrGroupId = groupId,
                                     commitBytes = pubMsg.content,
@@ -1303,6 +1319,7 @@ class MarmotInboundProcessor(
                                     groupId,
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     preState?.let(::selfRemoveSenders).orEmpty(),
+                                    committer = committer,
                                 )
                             }
                         }

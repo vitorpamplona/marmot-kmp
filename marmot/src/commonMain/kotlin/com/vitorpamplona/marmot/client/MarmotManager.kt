@@ -651,6 +651,7 @@ class MarmotManager(
                 obligation.groupId,
                 obligation.pendingState.groupContext.epoch,
                 selfRemoveSenders(obligation.priorState),
+                committer = signer.pubKey,
             )
         }
 
@@ -2888,12 +2889,16 @@ class MarmotManager(
         // current profile's components there would report a nameless group
         // that never changes — so a rename would derive no row at all.
         val view = groupView(nostrGroupId)
-        return MarmotGroupSnapshot.of(
-            state = group.currentGroupState(),
-            memberAccounts = memberPubkeys(nostrGroupId).map { it.pubkey },
-            name = view?.name.orEmpty(),
-            admins = view?.adminPubkeys.orEmpty(),
-        )
+        return MarmotGroupSnapshot
+            .of(
+                state = group.currentGroupState(),
+                memberAccounts = memberPubkeys(nostrGroupId).map { it.pubkey },
+                name = view?.name.orEmpty(),
+                admins = view?.adminPubkeys.orEmpty(),
+            ).copy(
+                description = view?.description.orEmpty(),
+                retentionSeconds = retentionSeconds(nostrGroupId),
+            )
     }
 
     /**
@@ -2942,11 +2947,12 @@ class MarmotManager(
             val rows = MarmotSystemRowDiff.diff(baseline, current, actor, leavers)
             val now = TimeUtils.now()
             for (row in rows) {
-                // The row is attributed to the committer when there is one.
-                // With no actor it is still attributed to somebody, because an
-                // app event has a pubkey — this client, whose local derivation
-                // it is.
-                val appEvent = row.toAppEvent(actor ?: signer.pubKey, now)
+                // The row is OUR local derivation of authenticated state, so it is
+                // authored by this client whoever committed the change: the
+                // timeline admits a 1210 only from its own account
+                // ([MarmotAppEvent.isTimelineRow]). The committer travels in the
+                // row's `actor` field.
+                val appEvent = row.toAppEvent(signer.pubKey, now)
                 val json = appEvent.toJson().dropLast(1) + ",\"sig\":\"\"}"
                 persistDecryptedMessage(nostrGroupId, json)
                 // Surface it now as well as persisting it. Without this the

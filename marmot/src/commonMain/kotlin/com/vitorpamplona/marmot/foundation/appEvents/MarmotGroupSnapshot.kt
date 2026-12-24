@@ -32,6 +32,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /**
  * The slice of canonical group state that kind `1210` rows are derived from.
@@ -59,6 +60,13 @@ data class MarmotGroupSnapshot(
     /** The avatar's identity, so a REPLACEMENT is a change and not a no-op. */
     val avatarFingerprint: String,
     val isDisbanded: Boolean,
+    /**
+     * The group's description, or null when unknown: a baseline stored before snapshots kept it.
+     * Null on either side derives no row, so the first sync after an upgrade invents no change.
+     */
+    val description: String? = null,
+    /** The disappearing-message duration (`0x8005`, seconds, 0 = off), or null when unknown. */
+    val retentionSeconds: Long? = null,
 ) {
     /**
      * The snapshot as JSON, for the local store that remembers what the last
@@ -80,7 +88,11 @@ data class MarmotGroupSnapshot(
                     "has_avatar" to JsonPrimitive(hasAvatar),
                     "avatar" to JsonPrimitive(avatarFingerprint),
                     "disbanded" to JsonPrimitive(isDisbanded),
-                ),
+                ) +
+                    listOfNotNull(
+                        description?.let { "description" to JsonPrimitive(it) },
+                        retentionSeconds?.let { "retention_seconds" to JsonPrimitive(it) },
+                    ),
             ),
         )
 
@@ -102,6 +114,8 @@ data class MarmotGroupSnapshot(
                     hasAvatar = obj["has_avatar"]?.jsonPrimitive?.boolean == true,
                     avatarFingerprint = obj["avatar"]?.jsonPrimitive?.content.orEmpty(),
                     isDisbanded = obj["disbanded"]?.jsonPrimitive?.boolean == true,
+                    description = obj["description"]?.jsonPrimitive?.content,
+                    retentionSeconds = obj["retention_seconds"]?.jsonPrimitive?.long,
                 )
             } catch (_: Exception) {
                 null
@@ -239,8 +253,23 @@ object MarmotSystemRowDiff {
         if (before.name != after.name) {
             rows.add(MarmotSystemEvent(MarmotSystemType.GROUP_RENAMED, actor = actor, name = after.name))
         }
+        if (before.description != null && after.description != null && before.description != after.description) {
+            rows.add(MarmotSystemEvent(MarmotSystemType.GROUP_DESCRIPTION_CHANGED, actor = actor))
+        }
         if (before.avatarFingerprint != after.avatarFingerprint) {
             rows.add(MarmotSystemEvent(MarmotSystemType.GROUP_AVATAR_CHANGED, actor = actor))
+        }
+        val oldRetention = before.retentionSeconds
+        val newRetention = after.retentionSeconds
+        if (oldRetention != null && newRetention != null && oldRetention != newRetention) {
+            rows.add(
+                MarmotSystemEvent(
+                    MarmotSystemType.DISAPPEARING_TIMER_CHANGED,
+                    actor = actor,
+                    oldRetentionSeconds = oldRetention,
+                    newRetentionSeconds = newRetention,
+                ),
+            )
         }
         // Disband is absorbing and terminal, so it can only be entered once —
         // and a group that somehow reported leaving it has no row for that.
