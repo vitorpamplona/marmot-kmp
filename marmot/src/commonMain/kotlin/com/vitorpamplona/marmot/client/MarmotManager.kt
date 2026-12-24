@@ -1842,6 +1842,7 @@ class MarmotManager(
         desync.seed(nostrGroupId, TimeUtils.now())
         subscriptionManager.subscribeGroup(nostrGroupId)
         markCreatedLocally(nostrGroupId)
+        recordFoundingBaseline(nostrGroupId)
         Log.d("MarmotManager") { "createGroup($nostrGroupId): persisted and subscribed" }
         return nostrGroupId
     }
@@ -1902,9 +1903,22 @@ class MarmotManager(
         desync.seed(nostrGroupId, TimeUtils.now())
         subscriptionManager.subscribeGroup(nostrGroupId)
         markCreatedLocally(nostrGroupId)
+        recordFoundingBaseline(nostrGroupId)
         // A solo creation's generation is its epoch 0; a founding Add replaces it with epoch 1's.
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return nostrGroupId
+    }
+
+    /**
+     * Records the one-member group a creation made as the system rows' baseline.
+     *
+     * Without it the first sync, after the founding Add, would establish the baseline with the
+     * first invitee already in it, and the creator would never see "added" for that member,
+     * only for the ones after.
+     */
+    private suspend fun recordFoundingBaseline(nostrGroupId: HexKey) {
+        val rows = syncGroupSystemRows(nostrGroupId, actor = signer.pubKey)
+        if (rows.isNotEmpty()) Log.w("MarmotManager") { "createGroup($nostrGroupId): a new group derived ${rows.size} row(s)" }
     }
 
     /** The signature before [createCurrentProfileGroup] took a ciphersuite, kept so code compiled against it still links. */

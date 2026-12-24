@@ -91,4 +91,40 @@ class MarmotSystemRowActorTest {
             assertEquals(3600L, rows[3].second.newRetentionSeconds)
             assertEquals(0L, rows[3].second.oldRetentionSeconds)
         }
+
+    @Test
+    fun `the creator sees a row for the first member it adds`() =
+        runBlocking {
+            val alice = Fixture()
+            val bob = Fixture()
+            val carol = Fixture()
+            alice.manager.createCurrentProfileGroup(
+                nostrGroupId = nostrGroupId,
+                relays = listOf("wss://relay.invalid"),
+                profile = GroupProfileV1("named from the start", ""),
+            )
+            alice.manager.addMember(nostrGroupId, bob.manager.generateKeyPackageEvent(relays = emptyList()), emptyList())
+            alice.manager.addMember(nostrGroupId, carol.manager.generateKeyPackageEvent(relays = emptyList()), emptyList())
+
+            val rows = alice.rows(nostrGroupId).map { it.second }
+            // The founding Add is a real change: Bob was not in the one-member group Alice made.
+            // The name was there from the start, so there is no rename row.
+            assertEquals(
+                listOf(MarmotSystemType.MEMBER_ADDED to bob.signer.pubKey, MarmotSystemType.MEMBER_ADDED to carol.signer.pubKey),
+                rows.map { it.systemType to it.subject },
+            )
+            assertTrue(rows.all { it.actor == alice.signer.pubKey })
+        }
+
+    @Test
+    fun `a legacy group's creator sees a row for the first member it adds`() =
+        runBlocking {
+            val alice = Fixture()
+            val bob = Fixture()
+            alice.manager.createGroup(nostrGroupId)
+            alice.manager.addMember(nostrGroupId, bob.manager.generateKeyPackageEvent(relays = emptyList()), emptyList())
+
+            val rows = alice.rows(nostrGroupId).map { it.second }
+            assertEquals(listOf(MarmotSystemType.MEMBER_ADDED to bob.signer.pubKey), rows.map { it.systemType to it.subject })
+        }
 }

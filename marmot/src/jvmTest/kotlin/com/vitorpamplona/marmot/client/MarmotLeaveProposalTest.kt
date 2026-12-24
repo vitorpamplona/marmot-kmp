@@ -241,8 +241,14 @@ class MarmotLeaveProposalTest {
                     .filter { it.kind == MarmotAppEvent.KIND_SYSTEM }
                     .mapNotNull { MarmotSystemEvent.fromAppEvent(MarmotAppEvent.fromEvent(it)) }
 
+            // The creator saw the founding Add too; the departures are the rows after it.
+            val founding = listOf(bob, carol, dave).map { MarmotSystemType.MEMBER_ADDED to it.signer.pubKey }.sortedBy { it.second }
+            assertEquals(founding, rows(alice).filter { it.systemType == MarmotSystemType.MEMBER_ADDED }.map { it.systemType to it.subject })
+
+            suspend fun departures(f: Fixture) = rows(f).filter { it.systemType != MarmotSystemType.MEMBER_ADDED }
+
             // The committer.
-            val aliceLeft = rows(alice).single { it.subject == carol.signer.pubKey }
+            val aliceLeft = departures(alice).single { it.subject == carol.signer.pubKey }
             assertEquals(MarmotSystemType.MEMBER_LEFT, aliceLeft.systemType, "alice committed carol's own SelfRemove")
             assertEquals(carol.signer.pubKey, aliceLeft.actor)
 
@@ -259,7 +265,7 @@ class MarmotLeaveProposalTest {
             assertIs<MarmotIngestResult.Commit>(removed)
             assertTrue(removed.inner.departedBySelfRemove.isEmpty())
             assertEquals(MarmotSystemType.MEMBER_REMOVED, rows(bob).single { it.subject == dave.signer.pubKey }.systemType)
-            val aliceRemoved = rows(alice).single { it.subject == dave.signer.pubKey }
+            val aliceRemoved = departures(alice).single { it.subject == dave.signer.pubKey }
             assertEquals(MarmotSystemType.MEMBER_REMOVED, aliceRemoved.systemType)
             assertEquals(alice.signer.pubKey, aliceRemoved.actor)
         }
