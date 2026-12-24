@@ -175,8 +175,14 @@ object MarmotPolls {
         }
         val votes = HashMap<HexKey, Vote>()
         for ((voter, list) in byVoter) {
-            val newest = list.distinctBy { it.id }.sortedWith(NEWEST_FIRST).take(MAX_RESPONSES_PER_VOTER)
-            for (response in newest) {
+            // The revision is read once per response, not inside the comparator on every comparison.
+            val newest =
+                list
+                    .distinctBy { it.id }
+                    .map { RankedResponse(it, rankRevision(it)) }
+                    .sortedWith(NEWEST_FIRST)
+                    .take(MAX_RESPONSES_PER_VOTER)
+            for ((response) in newest) {
                 val options = castVote(pollId, poll, response) ?: continue
                 if (options.isNotEmpty()) votes[voter] = Vote(voter, options, response.createdAt, response.id)
                 break
@@ -185,8 +191,19 @@ object MarmotPolls {
         return Tally(votes)
     }
 
-    private val NEWEST_FIRST: Comparator<Event> =
-        compareByDescending<Event> { it.createdAt }.thenByDescending { rankRevision(it) }.thenByDescending { it.id }
+    private data class RankedResponse(
+        val event: Event,
+        val revision: Long,
+    )
+
+    private val NEWEST_FIRST: Comparator<RankedResponse> =
+        Comparator { a, b ->
+            when {
+                a.event.createdAt != b.event.createdAt -> b.event.createdAt.compareTo(a.event.createdAt)
+                a.revision != b.revision -> b.revision.compareTo(a.revision)
+                else -> b.event.id.compareTo(a.event.id)
+            }
+        }
 
     /**
      * The revision a response ranks by, read as MDK's SQL does (`POLL_REVISION_SQL`): the second
