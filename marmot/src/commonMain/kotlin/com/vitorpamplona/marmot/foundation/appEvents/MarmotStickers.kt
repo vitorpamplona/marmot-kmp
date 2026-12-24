@@ -57,13 +57,14 @@ object MarmotStickers {
     }
 
     /**
-     * The sticker [event] sends, or null when it is not a sticker message: not kind 9, no
+     * The sticker [event] sends, or null when it is not a sticker message: not kind 9, content
+     * that is not empty (a text message that happens to carry a `sticker` tag is still text), no
      * `sticker` tag, more than one (MDK rejects that as ambiguous), or a tag that breaks the
      * shape (pack address, a 1..64 `[A-Za-z0-9_]` shortcode, a 64-hex SHA-256; extra fields
      * after those three are ignored, as sonar-stickers does).
      */
     fun referenceOf(event: Event): Reference? {
-        if (event.kind != MarmotAppEvent.KIND_CHAT) return null
+        if (event.kind != MarmotAppEvent.KIND_CHAT || event.content.isNotEmpty()) return null
         var found: Array<String>? = null
         for (tag in event.tags) {
             if (tag.isEmpty() || tag[0] != TAG_STICKER) continue

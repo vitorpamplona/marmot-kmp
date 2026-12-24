@@ -34,7 +34,8 @@ class MarmotStickersTest {
     private fun message(
         vararg tags: Array<String>,
         kind: Int = MarmotAppEvent.KIND_CHAT,
-    ) = Event("1".repeat(64), "c".repeat(64), 100, kind, arrayOf(*tags), "", "")
+        content: String = "",
+    ) = Event("1".repeat(64), "c".repeat(64), 100, kind, arrayOf(*tags), content, "")
 
     @Test
     fun readsMdksStickerMessage() {
@@ -64,5 +65,12 @@ class MarmotStickersTest {
         assertNull(MarmotStickers.referenceOf(message(arrayOf("sticker", "30031:$author:cats", "wave", "11"))))
         assertNull(MarmotStickers.referenceOf(message(good, kind = MarmotAppEvent.KIND_EDIT)), "only a chat message")
         assertNull(MarmotStickers.referenceOf(message(arrayOf("imeta", "url x"))))
+    }
+
+    @Test
+    fun aTextMessageWithAStickerTagIsText() {
+        val good = arrayOf("sticker", "30031:$author:cats", "wave", hash)
+        assertNull(MarmotStickers.referenceOf(message(good, content = "hello")), "a sticker message has empty content")
+        assertNull(MarmotStickers.referenceOf(message(good, content = " ")))
     }
 }
