@@ -275,6 +275,14 @@ class MarmotInboundProcessor(
     private val processedIdsMutex = Mutex()
 
     /**
+     * Serializes Welcome joins (whose group ID is only recovered inside
+     * `groupManager.processWelcome`) against [resetGroup] state reloads.
+     *
+     * Lock order: `welcomeResetLock -> withIngestLock(groupId) -> convergence.mutex / processedIdsMutex / groupManager.mutex`.
+     */
+    private val welcomeResetLock = Mutex()
+
+    /**
      * A local check of each joined state before it is installed: the post-quantum key pins, which
      * throw [com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException]
      * to hold the Welcome. Null admits every Welcome the protocol accepts.
@@ -301,7 +309,7 @@ class MarmotInboundProcessor(
      * event-id dedup collapses nothing. Worse, a hostile republisher can mint
      * unlimited distinct event ids for one MLS message.
      */
-    private val processedMessageIds = LinkedHashSet<String>()
+    private val processedMessageIds = LinkedHashMap<String, HexKey?>()
 
     /** One lock per group, so one group's events are processed one at a time: see [processGroupEvent]. */
     private val ingestLocks = HashMap<HexKey, Mutex>()
@@ -471,12 +479,8 @@ class MarmotInboundProcessor(
             }
         if (idToRemember != null && shouldRemember) {
             processedIdsMutex.withLock {
-                processedMessageIds.add(idToRemember)
-                // Trim the set if it exceeds the max size
-                if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                    val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                    repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
-                }
+                processedMessageIds[idToRemember] = groupId
+                trimProcessedIdsLocked()
             }
         }
 
@@ -690,37 +694,39 @@ class MarmotInboundProcessor(
                 is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
             }
 
-        // Join the group; nostrGroupId is derived from the MLS GroupContext's
-        // NostrGroupData extension. The h-tag hint (if any) is validated inside,
-        // and a Welcome for a group we are still a live member of is refused
-        // there, after decoding, whatever its tags said.
-        val nostrGroupId =
-            try {
-                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
-            } catch (e: PeerPqKeyUnconfirmedException) {
-                val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
-                Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
-                return WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
-            } catch (e: MarmotAlreadyMemberException) {
-                Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
-                return WelcomeResult.AlreadyJoined(e.nostrGroupId)
-            }
-        Log
-            .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
+        // Join the group and seed convergence under welcomeResetLock so a concurrent
+        // resetGroup reload cannot overwrite or race the newly joined state before
+        // trackGroup finishes. nostrGroupId is derived from NostrGroupData inside
+        // processWelcome, so the per-group lock is only known once join succeeds.
+        return welcomeResetLock.withLock {
+            val nostrGroupId =
+                try {
+                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+                } catch (e: PeerPqKeyUnconfirmedException) {
+                    val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
+                    Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
+                    return@withLock WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
+                } catch (e: MarmotAlreadyMemberException) {
+                    Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
+                    return@withLock WelcomeResult.AlreadyJoined(e.nostrGroupId)
+                }
+            Log
+                .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
 
-        // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
-        // bundle we actually used, not the "e" tag, for the same reason the
-        // lookup above is.
-        keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
+            // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
+            // bundle we actually used, not the "e" tag, for the same reason the
+            // lookup above is.
+            keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
 
-        // Seed convergence with the joined state, so the very first inbound
-        // commit already has a retained parent to fall back to.
-        convergence.trackGroup(nostrGroupId)
+            // Seed convergence with the joined state, so the very first inbound
+            // commit already has a retained parent to fall back to.
+            trackGroup(nostrGroupId)
 
-        return WelcomeResult.Joined(
-            nostrGroupId = nostrGroupId,
-            needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
-        )
+            WelcomeResult.Joined(
+                nostrGroupId = nostrGroupId,
+                needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+            )
+        }
     }
 
     private sealed class ReferencedTree {
@@ -788,15 +794,17 @@ class MarmotInboundProcessor(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
     ): WelcomeResult =
-        try {
-            val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
-            convergence.trackGroup(nostrGroupId)
-            WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
-        } catch (e: MarmotAlreadyMemberException) {
-            WelcomeResult.AlreadyJoined(e.nostrGroupId)
-        } catch (e: Exception) {
-            Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
-            WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+        welcomeResetLock.withLock {
+            try {
+                val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
+                trackGroup(nostrGroupId)
+                WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
+            } catch (e: MarmotAlreadyMemberException) {
+                WelcomeResult.AlreadyJoined(e.nostrGroupId)
+            } catch (e: Exception) {
+                Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
+                WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+            }
         }
 
     /**
@@ -832,6 +840,10 @@ class MarmotInboundProcessor(
      * echo of the same event is treated as a [GroupEventResult.Duplicate]
      * instead of being re-applied.
      *
+     * Records `groupId = null`, so [forgetGroup] and [resetGroup] will not clear it;
+     * callers that need per-group rollback cleanup should pass the explicit `groupId`
+     * via the two-argument overload.
+     *
      * Callers should invoke this right after publishing a commit (e.g. from
      * [com.vitorpamplona.marmot.client.MarmotManager.addMember])
      * because `group.addMember` / `group.commit` have already advanced the
@@ -839,12 +851,32 @@ class MarmotInboundProcessor(
      * with a confirmation-tag / transcript mismatch.
      */
     suspend fun markMessageProcessed(marmotMessageId: HexKey) {
+        markMessageProcessed(marmotMessageId, groupId = null)
+    }
+
+    /**
+     * Mark a kind:445 Marmot message id as already processed, optionally associating it with
+     * [groupId] so [forgetGroup] / [resetGroup] can clear per-group dedup without affecting
+     * other groups.
+     */
+    suspend fun markMessageProcessed(
+        marmotMessageId: HexKey,
+        groupId: HexKey?,
+    ) {
         processedIdsMutex.withLock {
-            processedMessageIds.add(marmotMessageId)
-            if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
-            }
+            val existing = processedMessageIds[marmotMessageId]
+            processedMessageIds[marmotMessageId] = groupId ?: existing
+            trimProcessedIdsLocked()
+        }
+    }
+
+    /** Under [processedIdsMutex]. */
+    private fun trimProcessedIdsLocked() {
+        val trimCount = processedMessageIds.size - MAX_PROCESSED_IDS
+        if (trimCount <= 0) return
+        val keys = processedMessageIds.keys.take(trimCount)
+        for (key in keys) {
+            processedMessageIds.remove(key)
         }
     }
 
@@ -857,8 +889,13 @@ class MarmotInboundProcessor(
      * authored against is still held.
      */
     suspend fun trackGroup(groupId: HexKey) {
-        convergence.trackGroup(groupId)
+        withIngestLock(groupId) { convergence.trackGroup(groupId) }
     }
+
+    internal suspend fun <T> withGroupIngestLock(
+        groupId: HexKey,
+        block: suspend () -> T,
+    ): T = withIngestLock(groupId, block)
 
     /**
      * Record a commit WE authored and already applied locally.
@@ -870,6 +907,17 @@ class MarmotInboundProcessor(
      * the group — the outbound helper cannot recover it afterwards.
      */
     suspend fun recordLocalCommit(
+        groupId: HexKey,
+        framedCommitBytes: ByteArray,
+        sourceEpoch: Long,
+        preState: MlsGroupState?,
+    ) {
+        withIngestLock(groupId) {
+            recordLocalCommitLocked(groupId, framedCommitBytes, sourceEpoch, preState)
+        }
+    }
+
+    internal suspend fun recordLocalCommitLocked(
         groupId: HexKey,
         framedCommitBytes: ByteArray,
         sourceEpoch: Long,
@@ -895,12 +943,21 @@ class MarmotInboundProcessor(
         resultingState: MlsGroupState,
     ): GroupEventResult =
         withIngestLock(groupId) {
-            markMessageProcessed(marmotMessageId(framedCommitBytes))
-            when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
-                ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
-                ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
-            }
+            offerOwnCommitLocked(groupId, framedCommitBytes, sourceEpoch, resultingState)
         }
+
+    internal suspend fun offerOwnCommitLocked(
+        groupId: HexKey,
+        framedCommitBytes: ByteArray,
+        sourceEpoch: Long,
+        resultingState: MlsGroupState,
+    ): GroupEventResult {
+        markMessageProcessed(marmotMessageId(framedCommitBytes), groupId)
+        return when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
+            ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
+            ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
+        }
+    }
 
     /**
      * Resolve [groupId]'s open convergence pass now, without waiting for its
@@ -942,6 +999,90 @@ class MarmotInboundProcessor(
     /** Drop all convergence state. */
     suspend fun clearPendingCommits() {
         convergence.clear()
+    }
+
+    /**
+     * Drop in-memory convergence state and per-group processed-message deduplication for [groupId].
+     *
+     * Intended for group teardown (leave, reset-out-of-sync, discard, or delete); rollback callers
+     * that re-seed the group should use [resetGroup] so forget, state reload, and reseed happen
+     * atomically under [withIngestLock].
+     *
+     * In-memory only: does not remove persisted convergence windows from the durable state store.
+     * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
+     * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
+     */
+    suspend fun forgetGroup(groupId: HexKey) {
+        withIngestLock(groupId) {
+            convergence.forget(groupId)
+            processedIdsMutex.withLock {
+                processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+            }
+        }
+    }
+
+    /**
+     * Atomically drop in-memory convergence state and per-group processed-message deduplication
+     * for [groupId], run [reloadState], and reseed convergence tracking under both the global
+     * `welcomeResetLock` and [groupId]'s ingest lock (`welcomeResetLock -> withIngestLock(groupId)`).
+     *
+     * Holding `welcomeResetLock` and [groupId]'s ingest lock across forget, state reload, and reseed
+     * prevents a concurrent [processGroupEvent], [recordLocalCommit], confirmed publish follow-through,
+     * or Welcome join (`processWelcome` / `joinWithBundle`) from racing the state reload or observing an
+     * unseeded context in between.
+     *
+     * Caller requirements for [reloadState]:
+     * - Runs while holding BOTH the processor-global non-reentrant `welcomeResetLock` (which
+     *   serializes Welcome joins across all groups) AND [groupId]'s non-reentrant ingest lock.
+     *   Consequently, [reloadState] MUST NOT invoke `processWelcome`, [joinWithBundle], or
+     *   [resetGroup] for **any** group, MUST NOT invoke [MarmotInboundProcessor] ingest or
+     *   convergence methods for [groupId], and MUST NOT wait on a host lock that a coroutine entering
+     *   a Welcome join (any group) or ingest ([groupId]) can already hold.
+     * - Keep [reloadState] brief: `welcomeResetLock` blocks Welcome joins across all groups while it runs.
+     * - Re-seed reads from [groupManager]'s in-memory snapshot and persisted convergence window, so
+     *   [reloadState] must reinstall the rolled-back MLS state into [groupManager] (e.g.
+     *   [MlsGroupManager.installState]) rather than only rolling back durable storage.
+     * - Must not swallow rollback failures: if [reloadState] throws, convergence and dedup for
+     *   [groupId] have already been cleared without reseeding.
+     *
+     * In-memory only: persisted convergence windows in the state store are not deleted here, so
+     * the reseed reads whatever [reloadState] left in memory and in the durable window store.
+     * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
+     * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
+     */
+    suspend fun resetGroup(
+        groupId: HexKey,
+        reloadState: suspend () -> Unit = {},
+    ) {
+        welcomeResetLock.withLock {
+            withIngestLock(groupId) {
+                convergence.forget(groupId)
+                processedIdsMutex.withLock {
+                    processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+                }
+                reloadState()
+                convergence.trackGroup(groupId)
+            }
+        }
+    }
+
+    /**
+     * Remove a single [marmotMessageId] from the in-memory deduplication cache under [groupId]'s
+     * ingest lock so a rolled-back event can be replayed without dropping the rest of the group's
+     * cache or racing an in-flight [processGroupEvent] for [groupId].
+     *
+     * Note: [groupId] selects the per-group ingest lock for serialization; removal itself is keyed
+     * by [marmotMessageId].
+     */
+    suspend fun forgetProcessedMessage(
+        groupId: HexKey,
+        marmotMessageId: HexKey,
+    ) {
+        withIngestLock(groupId) {
+            processedIdsMutex.withLock {
+                processedMessageIds.remove(marmotMessageId)
+            }
+        }
     }
 
     private suspend fun processPrivateMessage(
