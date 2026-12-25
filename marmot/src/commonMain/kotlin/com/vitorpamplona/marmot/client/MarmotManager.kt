@@ -2934,6 +2934,15 @@ class MarmotManager(
      * The very first call on a group establishes the baseline and writes
      * nothing. Announcing every existing member as newly added would be a
      * timeline full of events that did not happen.
+     *
+     * Where that baseline starts decides which rows a member gets. The creator's
+     * starts at the one-member group, before any Add: both creation paths call
+     * this once right away (`recordFoundingBaseline`), so the founding Add (the
+     * first invitee) gets its `member_added` row like every later one. A joiner's
+     * starts at the Welcome it joined with, on MDK as here, so it gets no row for
+     * its own arrival or for the members already there. A group created before
+     * the creator's baseline existed keeps the one its first sync recorded: no
+     * row is back-filled.
      */
     suspend fun syncGroupSystemRows(
         nostrGroupId: HexKey,
