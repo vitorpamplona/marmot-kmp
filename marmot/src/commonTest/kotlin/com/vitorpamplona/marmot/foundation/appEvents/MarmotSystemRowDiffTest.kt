@@ -197,7 +197,7 @@ class MarmotSystemRowDiffTest {
     }
 
     @Test
-    fun `a description change derives one row, an unknown baseline none`() {
+    fun `a description change derives one row and an unknown baseline none`() {
         val before = snapshot().copy(description = "old")
         val rows = MarmotSystemRowDiff.diff(before, before.copy(description = "new"), actor = bob)
         assertEquals(listOf(MarmotSystemType.GROUP_DESCRIPTION_CHANGED), rows.map { it.systemType })
@@ -229,7 +229,7 @@ class MarmotSystemRowDiffTest {
     }
 
     @Test
-    fun `description and retention survive the stored snapshot, and an old one reads them as unknown`() {
+    fun `description and retention survive the stored snapshot and an old one reads them as unknown`() {
         val full = snapshot().copy(description = "about", retentionSeconds = 60)
         assertEquals(full, MarmotGroupSnapshot.decode(full.encode()))
         val legacy = assertNotNull(MarmotGroupSnapshot.decode(snapshot().encode()))
