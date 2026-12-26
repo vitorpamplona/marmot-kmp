@@ -1313,6 +1313,10 @@ class MlsGroupManager(
         // caller needs, not a later "epoch mismatch".
         val retainedBefore = group.retainedSecrets()
         val preEpoch = group.epoch
+        // The tree's identities before anything merges: a PrivateMessage Commit applies inside
+        // `group.decrypt`, so the committer must be read from the epoch it committed in, not from
+        // the tree its own Commit produced (an Update path may have replaced its leaf).
+        val preIdentities = keysOf(nostrGroupId)?.identities
         val currentFailure: Exception =
             try {
                 val result = group.decrypt(messageBytes)
@@ -1328,7 +1332,13 @@ class MlsGroupManager(
                 } else if (result.contentType == ContentType.APPLICATION) {
                     noteReceived(nostrGroupId)
                 }
-                return AttributedMessage(result, group.memberIdentityHex(result.senderLeafIndex))
+                val sender =
+                    if (result.contentType == ContentType.COMMIT && preIdentities != null) {
+                        preIdentities.getOrNull(result.senderLeafIndex)
+                    } else {
+                        group.memberIdentityHex(result.senderLeafIndex)
+                    }
+                return AttributedMessage(result, sender)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 e

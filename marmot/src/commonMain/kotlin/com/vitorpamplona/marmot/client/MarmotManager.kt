@@ -651,6 +651,7 @@ class MarmotManager(
                 obligation.groupId,
                 obligation.pendingState.groupContext.epoch,
                 selfRemoveSenders(obligation.priorState),
+                committer = signer.pubKey,
             )
         }
 
@@ -1841,6 +1842,7 @@ class MarmotManager(
         desync.seed(nostrGroupId, TimeUtils.now())
         subscriptionManager.subscribeGroup(nostrGroupId)
         markCreatedLocally(nostrGroupId)
+        recordFoundingBaseline(nostrGroupId)
         Log.d("MarmotManager") { "createGroup($nostrGroupId): persisted and subscribed" }
         return nostrGroupId
     }
@@ -1901,9 +1903,22 @@ class MarmotManager(
         desync.seed(nostrGroupId, TimeUtils.now())
         subscriptionManager.subscribeGroup(nostrGroupId)
         markCreatedLocally(nostrGroupId)
+        recordFoundingBaseline(nostrGroupId)
         // A solo creation's generation is its epoch 0; a founding Add replaces it with epoch 1's.
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return nostrGroupId
+    }
+
+    /**
+     * Records the one-member group a creation made as the system rows' baseline.
+     *
+     * Without it the first sync, after the founding Add, would establish the baseline with the
+     * first invitee already in it, and the creator would never see "added" for that member,
+     * only for the ones after.
+     */
+    private suspend fun recordFoundingBaseline(nostrGroupId: HexKey) {
+        val rows = syncGroupSystemRows(nostrGroupId, actor = signer.pubKey)
+        if (rows.isNotEmpty()) Log.w("MarmotManager") { "createGroup($nostrGroupId): a new group derived ${rows.size} row(s)" }
     }
 
     /** The signature before [createCurrentProfileGroup] took a ciphersuite, kept so code compiled against it still links. */
@@ -2888,12 +2903,16 @@ class MarmotManager(
         // current profile's components there would report a nameless group
         // that never changes — so a rename would derive no row at all.
         val view = groupView(nostrGroupId)
-        return MarmotGroupSnapshot.of(
-            state = group.currentGroupState(),
-            memberAccounts = memberPubkeys(nostrGroupId).map { it.pubkey },
-            name = view?.name.orEmpty(),
-            admins = view?.adminPubkeys.orEmpty(),
-        )
+        return MarmotGroupSnapshot
+            .of(
+                state = group.currentGroupState(),
+                memberAccounts = memberPubkeys(nostrGroupId).map { it.pubkey },
+                name = view?.name.orEmpty(),
+                admins = view?.adminPubkeys.orEmpty(),
+            ).copy(
+                description = view?.description.orEmpty(),
+                retentionSeconds = retentionSeconds(nostrGroupId),
+            )
     }
 
     /**
@@ -2915,6 +2934,15 @@ class MarmotManager(
      * The very first call on a group establishes the baseline and writes
      * nothing. Announcing every existing member as newly added would be a
      * timeline full of events that did not happen.
+     *
+     * Where that baseline starts decides which rows a member gets. The creator's
+     * starts at the one-member group, before any Add: both creation paths call
+     * this once right away (`recordFoundingBaseline`), so the founding Add (the
+     * first invitee) gets its `member_added` row like every later one. A joiner's
+     * starts at the Welcome it joined with, on MDK as here, so it gets no row for
+     * its own arrival or for the members already there. A group created before
+     * the creator's baseline existed keeps the one its first sync recorded: no
+     * row is back-filled.
      */
     suspend fun syncGroupSystemRows(
         nostrGroupId: HexKey,
@@ -2942,11 +2970,12 @@ class MarmotManager(
             val rows = MarmotSystemRowDiff.diff(baseline, current, actor, leavers)
             val now = TimeUtils.now()
             for (row in rows) {
-                // The row is attributed to the committer when there is one.
-                // With no actor it is still attributed to somebody, because an
-                // app event has a pubkey — this client, whose local derivation
-                // it is.
-                val appEvent = row.toAppEvent(actor ?: signer.pubKey, now)
+                // The row is OUR local derivation of authenticated state, so it is
+                // authored by this client whoever committed the change: the
+                // timeline admits a 1210 only from its own account
+                // ([MarmotAppEvent.isTimelineRow]). The committer travels in the
+                // row's `actor` field.
+                val appEvent = row.toAppEvent(signer.pubKey, now)
                 val json = appEvent.toJson().dropLast(1) + ",\"sig\":\"\"}"
                 persistDecryptedMessage(nostrGroupId, json)
                 // Surface it now as well as persisting it. Without this the

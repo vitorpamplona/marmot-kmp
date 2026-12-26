@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.foundation.appEvents
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -193,5 +194,46 @@ class MarmotSystemRowDiffTest {
         val event = row.toAppEvent(alice, 1700000000L)
         val decoded = MarmotSystemEvent.fromAppEvent(MarmotAppEvent.decode(event.toJson()))
         assertEquals("renamed to \"quoted\"", decoded?.text)
+    }
+
+    @Test
+    fun `a description change derives one row and an unknown baseline none`() {
+        val before = snapshot().copy(description = "old")
+        val rows = MarmotSystemRowDiff.diff(before, before.copy(description = "new"), actor = bob)
+        assertEquals(listOf(MarmotSystemType.GROUP_DESCRIPTION_CHANGED), rows.map { it.systemType })
+        assertEquals(bob, rows[0].actor)
+        // A baseline stored before snapshots kept the description says nothing about it.
+        assertEquals(emptyList(), MarmotSystemRowDiff.diff(snapshot(), before.copy(description = "new"), actor = bob))
+    }
+
+    @Test
+    fun `a retention change derives MDK's disappearing_timer_changed with both durations`() {
+        val before = snapshot().copy(retentionSeconds = 0)
+        val rows = MarmotSystemRowDiff.diff(before, before.copy(retentionSeconds = 3600), actor = bob)
+        assertEquals(1, rows.size)
+        val row = rows[0]
+        assertEquals(MarmotSystemType.DISAPPEARING_TIMER_CHANGED, row.systemType)
+        assertEquals("disappearing_timer_changed", row.systemType.wireName)
+        assertEquals("Disappearing timer changed", row.text)
+        assertEquals(0L, row.oldRetentionSeconds)
+        assertEquals(3600L, row.newRetentionSeconds)
+        assertEquals(
+            "{\"v\":1,\"system_type\":\"disappearing_timer_changed\",\"text\":\"Disappearing timer changed\"," +
+                "\"data\":{\"actor\":\"$bob\",\"old_retention_seconds\":0,\"new_retention_seconds\":3600}}",
+            row.toContentJson(),
+        )
+        val decoded = assertNotNull(MarmotSystemEvent.fromAppEvent(MarmotAppEvent.decode(row.toAppEvent(alice, 10).toJson())))
+        assertEquals(3600L, decoded.newRetentionSeconds)
+        assertEquals(0L, decoded.oldRetentionSeconds)
+        assertEquals(emptyList(), MarmotSystemRowDiff.diff(snapshot(), before.copy(retentionSeconds = 3600)), "unknown baseline")
+    }
+
+    @Test
+    fun `description and retention survive the stored snapshot and an old one reads them as unknown`() {
+        val full = snapshot().copy(description = "about", retentionSeconds = 60)
+        assertEquals(full, MarmotGroupSnapshot.decode(full.encode()))
+        val legacy = assertNotNull(MarmotGroupSnapshot.decode(snapshot().encode()))
+        assertNull(legacy.description)
+        assertNull(legacy.retentionSeconds)
     }
 }

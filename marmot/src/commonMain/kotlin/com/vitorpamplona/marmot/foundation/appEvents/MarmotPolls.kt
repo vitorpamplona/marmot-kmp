@@ -40,7 +40,8 @@ import com.vitorpamplona.quartz.utils.TimeUtils
  * response instead of being dropped from it.
  *
  * Kind `1068` carries the question and options, kind `1018` one voter's
- * complete selection. Both are ordinary unsigned app events inside MLS, so
+ * complete selection, or (MDK 0.24) no selection at all with a [TAG_POLL_REVISION]
+ * second tag: a withdrawal, which takes the voter out of the tally. Both are ordinary unsigned app events inside MLS, so
  * the authenticated sender is the voter and votes are never anonymous.
  */
 object MarmotPolls {
@@ -60,6 +61,13 @@ object MarmotPolls {
     private const val TAG_ENDS_AT = "endsAt"
     private const val TAG_RESPONSE = "response"
     private const val TAG_EVENT = "e"
+
+    /**
+     * MDK 0.24's second tag on a stamped response, `["marmot-poll-revision","<n>"]`: a positive
+     * signed 64-bit decimal without leading zeros. It orders one voter's responses within the same
+     * second, and makes an empty selection a withdrawal. A response without it has revision zero.
+     */
+    const val TAG_POLL_REVISION = "marmot-poll-revision"
 
     enum class PollType(
         val nip88: String,
@@ -91,7 +99,9 @@ object MarmotPolls {
      *
      * A response counts only when it is unsigned, well formed, names this poll, was sent while the
      * poll was open and fits its selection rules; anything else is no vote, and leaves the voter's
-     * earlier valid vote standing. MDK also stops looking past a voter's newest 64 responses, so 64
+     * earlier valid vote standing. A valid withdrawal (an empty selection stamped with a
+     * [TAG_POLL_REVISION]) casts the empty set: when it is the voter's winning response, they have
+     * no vote ([tally] leaves them out). MDK also stops looking past a voter's newest 64 responses, so 64
      * newer malformed ones would hide an older valid vote there; a tally that keeps every response
      * differs in that one case.
      */
@@ -103,9 +113,11 @@ object MarmotPolls {
         // A member votes inside the group, as an unsigned rumor. A signed response came from a
         // relay outside it: knowing the poll's id must not be enough to vote in a group's poll.
         if (response.sig.isNotEmpty()) return null
-        val (target, selections) = parseResponse(response) ?: return null
-        if (target != pollId || !isValidResponse(poll, response.createdAt, selections)) return null
-        return selections.toSet()
+        val parsed = parseStampedResponse(response) ?: return null
+        if (parsed.pollId != pollId) return null
+        if (parsed.isWithdrawal) return if (isInWindow(poll, response.createdAt)) emptySet() else null
+        if (!isValidResponse(poll, response.createdAt, parsed.selections)) return null
+        return parsed.selections.toSet()
     }
 
     /** MDK looks at no more than a voter's newest this many responses to one poll. */
@@ -142,8 +154,10 @@ object MarmotPolls {
     /**
      * The effective votes on the poll [pollId] defines as [poll], from every response the group
      * holds, as MDK's timeline counts them (`effective_poll_votes`): each voter's newest response
-     * that [castVote] accepts counts, newest by `created_at` and then by the larger id, and a later
-     * response that is no vote leaves it standing. Only a voter's newest [MAX_RESPONSES_PER_VOTER]
+     * that [castVote] accepts counts, newest by `created_at`, then by the larger
+     * [TAG_POLL_REVISION], then by the larger id, and a later response that is no vote leaves it
+     * standing. When that response is a withdrawal the voter has no vote and is absent from the
+     * tally, even if an earlier vote arrives after it. Only a voter's newest [MAX_RESPONSES_PER_VOTER]
      * responses naming this poll are looked at, as MDK does. [responses] may hold anything; signed
      * events and responses to other polls are passed over. The caller leaves out responses that
      * were deleted (by their voter, or by an admin's removal), as MDK does.
@@ -161,17 +175,75 @@ object MarmotPolls {
         }
         val votes = HashMap<HexKey, Vote>()
         for ((voter, list) in byVoter) {
-            val newest = list.distinctBy { it.id }.sortedWith(NEWEST_FIRST).take(MAX_RESPONSES_PER_VOTER)
-            for (response in newest) {
+            // The revision is read once per response, not inside the comparator on every comparison.
+            val newest =
+                list
+                    .distinctBy { it.id }
+                    .map { RankedResponse(it, rankRevision(it)) }
+                    .sortedWith(NEWEST_FIRST)
+                    .take(MAX_RESPONSES_PER_VOTER)
+            for ((response) in newest) {
                 val options = castVote(pollId, poll, response) ?: continue
-                votes[voter] = Vote(voter, options, response.createdAt, response.id)
+                if (options.isNotEmpty()) votes[voter] = Vote(voter, options, response.createdAt, response.id)
                 break
             }
         }
         return Tally(votes)
     }
 
-    private val NEWEST_FIRST: Comparator<Event> = compareByDescending<Event> { it.createdAt }.thenByDescending { it.id }
+    private data class RankedResponse(
+        val event: Event,
+        val revision: Long,
+    )
+
+    private val NEWEST_FIRST: Comparator<RankedResponse> =
+        Comparator { a, b ->
+            when {
+                a.event.createdAt != b.event.createdAt -> b.event.createdAt.compareTo(a.event.createdAt)
+                a.revision != b.revision -> b.revision.compareTo(a.revision)
+                else -> b.event.id.compareTo(a.event.id)
+            }
+        }
+
+    /**
+     * The revision a response ranks by, read as MDK's SQL does (`POLL_REVISION_SQL`): the second
+     * tag's number when it is a [TAG_POLL_REVISION] with a canonical integer, else zero. The full
+     * parse still decides whether the response counts.
+     */
+    private fun rankRevision(response: Event): Long {
+        val tag = response.tags.getOrNull(1) ?: return 0
+        if (tag.size < 2 || tag[0] != TAG_POLL_REVISION) return 0
+        return parseRevision(tag[1])?.coerceAtLeast(0) ?: 0
+    }
+
+    /**
+     * The revision [voter]'s next response to [pollId] stamped [createdAt] carries, as MDK
+     * allocates it (`client/mod.rs`): one past the highest revision among the voter's [responses]
+     * to that poll in that same second, or, when there are none, 1 for a withdrawal and 0 for a
+     * vote. Pass every response of the voter's this client knows of, sent or still pending, so a
+     * retry never reuses one. Two devices of one account can still pick the same revision in the
+     * same second; the event id then decides, as in MDK.
+     */
+    fun nextRevision(
+        voter: HexKey,
+        pollId: HexKey,
+        createdAt: Long,
+        responses: Iterable<Event>,
+        withdrawal: Boolean,
+    ): Long {
+        var highest: Long? = null
+        for (response in responses) {
+            if (response.kind != KIND_POLL_RESPONSE || response.pubKey != voter || response.createdAt != createdAt) continue
+            if (response.tags.none { it.size > 1 && it[0] == TAG_EVENT && it[1] == pollId }) continue
+            val revision = rankRevision(response)
+            if (highest == null || revision > highest) highest = revision
+        }
+        return when {
+            highest == null -> if (withdrawal) 1 else 0
+            highest == Long.MAX_VALUE -> Long.MAX_VALUE
+            else -> highest + 1
+        }
+    }
 
     // ---- building ----------------------------------------------------------
 
@@ -220,16 +292,31 @@ object MarmotPolls {
      * per chosen option. The content of a vote is always empty.
      *
      * A vote is a complete replacement of the voter's previous one, never a
-     * delta, and an empty selection is not an unvote.
+     * delta, and an empty selection is not an unvote here: a withdrawal needs a
+     * revision (the overload with one).
      */
     fun responseTags(
         pollEventId: HexKey,
         optionIds: List<String>,
+    ): Array<Array<String>>? = responseTags(pollEventId, optionIds, revision = 0)
+
+    /**
+     * MDK 0.24's `stamped_poll_response_tags`: the `e` tag, then `["marmot-poll-revision","<n>"]`
+     * when [revision] is positive, then one `response` tag per option. An empty [optionIds] is a
+     * withdrawal and needs a positive [revision]; revision zero is the bare shape [responseTags]
+     * builds. Null when the id, the selection or a negative revision breaks the profile.
+     */
+    fun responseTags(
+        pollEventId: HexKey,
+        optionIds: List<String>,
+        revision: Long,
     ): Array<Array<String>>? {
         if (!isValidEventId(pollEventId)) return null
-        if (!isValidSelectionShape(optionIds, MAX_OPTIONS)) return null
-        val tags = ArrayList<Array<String>>(optionIds.size + 1)
+        if (revision < 0) return null
+        if ((revision == 0L || optionIds.isNotEmpty()) && !isValidSelectionShape(optionIds, MAX_OPTIONS)) return null
+        val tags = ArrayList<Array<String>>(optionIds.size + 2)
         tags.add(arrayOf(TAG_EVENT, pollEventId))
+        if (revision > 0) tags.add(arrayOf(TAG_POLL_REVISION, revision.toString()))
         optionIds.forEach { tags.add(arrayOf(TAG_RESPONSE, it)) }
         return tags.toTypedArray()
     }
@@ -268,13 +355,46 @@ object MarmotPolls {
         poll: Event,
         optionIds: Collection<String>,
         createdAt: Long = TimeUtils.now(),
+    ): Event? = voteRumor(author, poll, optionIds, createdAt, revision = 0)
+
+    /**
+     * [voteRumor] stamped with [revision] ([nextRevision]), so it outranks the voter's earlier
+     * responses in the same second. Revision zero is the bare shape.
+     */
+    fun voteRumor(
+        author: HexKey,
+        poll: Event,
+        optionIds: Collection<String>,
+        createdAt: Long,
+        revision: Long,
     ): Event? {
         val definition = parsePoll(poll) ?: return null
         val known = definition.options.map { it.id }
         if (optionIds.any { it !in known }) return null
         val ordered = known.filter { it in optionIds }
         if (!isValidResponse(definition, createdAt, ordered)) return null
-        val tags = responseTags(poll.id, ordered) ?: return null
+        val tags = responseTags(poll.id, ordered, revision) ?: return null
+        return RumorAssembler.assembleRumor(author, EventTemplate<Event>(createdAt, KIND_POLL_RESPONSE, tags, ""))
+    }
+
+    /**
+     * A withdrawal by [author] of their vote on [poll], as the unsigned rumor White Noise sends
+     * (kind 1018, the `e` tag, a [TAG_POLL_REVISION], no `response`), or null when the poll is
+     * invalid or closed, or [revision] is not positive. Take [revision] from [nextRevision]. The
+     * voter can vote again while the poll is open. MDK also refuses to withdraw when this device
+     * knows of a vote of theirs stamped after [createdAt]; the caller checks that, since only it
+     * holds the voter's responses.
+     */
+    fun withdrawRumor(
+        author: HexKey,
+        poll: Event,
+        createdAt: Long = TimeUtils.now(),
+        revision: Long = 1,
+    ): Event? {
+        if (revision <= 0) return null
+        val definition = parsePoll(poll) ?: return null
+        if (!isInWindow(definition, createdAt)) return null
+        val tags = responseTags(poll.id, emptyList(), revision) ?: return null
         return RumorAssembler.assembleRumor(author, EventTemplate<Event>(createdAt, KIND_POLL_RESPONSE, tags, ""))
     }
 
@@ -330,13 +450,41 @@ object MarmotPolls {
         )
     }
 
-    /** The poll id and selection a kind-1018 [event] carries, or null when malformed. */
-    fun parseResponse(event: Event): Pair<HexKey, List<String>>? {
+    /**
+     * The poll id and selection a kind-1018 [event] carries, or null when malformed. A withdrawal
+     * ([parseStampedResponse]) reads as an empty selection.
+     */
+    fun parseResponse(event: Event): Pair<HexKey, List<String>>? = parseStampedResponse(event)?.let { it.pollId to it.selections }
+
+    /** One kind-1018 response as MDK 0.24 reads it (`parse_poll_response`). */
+    @Immutable
+    data class Response(
+        val pollId: HexKey,
+        /** The chosen option ids, in tag order; empty for a withdrawal. */
+        val selections: List<String>,
+        /** The [TAG_POLL_REVISION], or zero for a bare response. */
+        val revision: Long,
+    ) {
+        val isWithdrawal: Boolean get() = selections.isEmpty()
+    }
+
+    /**
+     * The poll id, selection and revision a kind-1018 [event] carries, or null when malformed. A
+     * [TAG_POLL_REVISION] is valid only as the second tag; an empty selection is valid only with
+     * one (a withdrawal), and a response without one must choose at least one option.
+     */
+    fun parseStampedResponse(event: Event): Response? {
         if (event.kind != KIND_POLL_RESPONSE || event.content.isNotEmpty() || event.tags.size > MAX_TAGS) return null
         var target: String? = null
         val selections = ArrayList<String>()
-        for (tag in event.tags) {
+        var revision = 0L
+        for ((index, tag) in event.tags.withIndex()) {
             when (tag.firstOrNull()) {
+                TAG_POLL_REVISION -> {
+                    if (index != 1 || tag.size != 2) return null
+                    revision = parseRevision(tag[1])?.takeIf { it > 0 } ?: return null
+                }
+
                 TAG_EVENT -> {
                     if (tag.size != 2 || target != null) return null
                     if (!isValidEventId(tag[1])) return null
@@ -350,9 +498,22 @@ object MarmotPolls {
             }
         }
         if (target == null) return null
-        if (!isValidSelectionShape(selections, MAX_OPTIONS)) return null
-        return target to selections
+        if ((revision == 0L || selections.isNotEmpty()) && !isValidSelectionShape(selections, MAX_OPTIONS)) return null
+        return Response(target, selections, revision)
     }
+
+    /** A canonical signed 64-bit decimal: digits after an optional `-`, no leading zero, in range. */
+    private fun parseRevision(value: String): Long? {
+        val digits = if (value.startsWith("-")) value.substring(1) else value
+        if (digits.isEmpty() || !digits.all { it in '0'..'9' }) return null
+        if (digits.length > 1 && digits[0] == '0') return null
+        return value.toLongOrNull()
+    }
+
+    private fun isInWindow(
+        poll: Definition,
+        respondedAt: Long,
+    ): Boolean = respondedAt >= poll.createdAt && (poll.endsAt == null || respondedAt <= poll.endsAt)
 
     /** True when a response stamped [respondedAt] choosing [selections] counts for [poll]. */
     fun isValidResponse(
