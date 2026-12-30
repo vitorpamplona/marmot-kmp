@@ -126,6 +126,7 @@ class MarmotDeviceGroupManager internal constructor(
     private val platform: String = "",
     private val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
     private val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+    private val epochClaimsStore: DeviceGroupEpochClaimsStore = InMemoryDeviceGroupEpochClaimsStore(),
     private val membershipStore: DeviceGroupMembershipStore = InMemoryDeviceGroupMembershipStore(),
 ) {
     /**
@@ -153,6 +154,7 @@ class MarmotDeviceGroupManager internal constructor(
             config.platform,
             config.workStore,
             config.outboxStore,
+            config.epochClaimsStore,
             config.membershipStore,
         ) {
         this.onOutboxUpdated = config.onOutboxUpdated
@@ -261,6 +263,8 @@ class MarmotDeviceGroupManager internal constructor(
         val m = manager
         if (slot == null && m != null) slot = m.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
         cached = trustStore.load() ?: DeviceGroupTrust(ownSlot)
+        persisted = cached
+        loadEpochClaims()
         m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
         loadWork()
         loadOutbox()
@@ -271,8 +275,13 @@ class MarmotDeviceGroupManager internal constructor(
 
     suspend fun trust(): DeviceGroupTrust = cached ?: (trustStore.load() ?: DeviceGroupTrust(ownSlot)).also { cached = it }
 
+    /** The trust record as last written or read: [cached] may hold a newer caught-up time ([saveClocks]). */
+    @Volatile
+    private var persisted: DeviceGroupTrust? = null
+
     private suspend fun saveTrust(trust: DeviceGroupTrust) {
         trustStore.save(trust)
+        persisted = trust
         cached = trust
     }
 
@@ -1384,7 +1393,7 @@ class MarmotDeviceGroupManager internal constructor(
         refresh()
     }
 
-    /** Per-epoch sender claims of the device group, so app events from an older epoch read their sender then. */
+    /** Per-epoch sender claims of the device group, so app events from an older epoch read their sender then; kept in [epochClaimsStore]. */
     private val epochClaims = LinkedHashMap<Long, Map<Int, HexKey>>()
 
     /**
@@ -1429,8 +1438,50 @@ class MarmotDeviceGroupManager internal constructor(
             val leaf = view.leafNode(i) ?: continue
             (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.let { map[i] = it.slot }
         }
+        if (epochClaims[group.epoch] == map) return
         epochClaims[group.epoch] = map
         while (epochClaims.size > EPOCH_CLAIMS_KEPT) epochClaims.remove(epochClaims.keys.first())
+        saveEpochClaims()
+    }
+
+    /** The claims a past run recorded for the trusted device group; another group's are dropped. */
+    private suspend fun loadEpochClaims() {
+        epochClaims.clear()
+        val stored =
+            try {
+                epochClaimsStore.load()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // Only late app events of older epochs depend on them: start without.
+                Log.w(TAG, "the device group's epoch claims are unreadable; older-epoch events wait for none", e)
+                null
+            } ?: return
+        if (stored.nostrGroupId != cached?.trustedNostrGroupId) return
+        stored.epochs
+            .sortedBy { it.epoch }
+            .takeLast(EPOCH_CLAIMS_KEPT)
+            .forEach { epochClaims[it.epoch] = it.claims }
+    }
+
+    private suspend fun saveEpochClaims() {
+        val nostrId = cached?.trustedNostrGroupId ?: return
+        try {
+            epochClaimsStore.save(DeviceGroupEpochClaims(nostrId, epochClaims.map { (epoch, claims) -> DeviceGroupEpochClaims.Epoch(epoch, claims) }))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // The claims stay in memory for this run; a restart reads older epochs' senders as it did before.
+            Log.w(TAG, "could not save the device group's epoch claims", e)
+        }
+    }
+
+    private suspend fun clearEpochClaims() {
+        epochClaims.clear()
+        try {
+            epochClaimsStore.save(null)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "could not forget the device group's epoch claims", e)
+        }
     }
 
     private suspend fun afterRosterChange(rosterMoved: Boolean = true) {
@@ -1566,7 +1617,7 @@ class MarmotDeviceGroupManager internal constructor(
                 carriedRejections = carried,
             ),
         )
-        epochClaims.clear()
+        clearEpochClaims()
         claims.clear()
         inventory = null
         inventoryClosed = 0
@@ -1692,7 +1743,7 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun discard(nostrGroupId: HexKey) {
         val m = manager
         if (m != null) m.discardDeviceGroup(nostrGroupId) else groupManager.removeGroupState(nostrGroupId)
-        epochClaims.clear()
+        clearEpochClaims()
     }
 
     /** `Removing it from chats`: this account's leaves of gone slots, out of every chat requiring `0x800d`. */
@@ -1823,16 +1874,61 @@ class MarmotDeviceGroupManager internal constructor(
 
     // ---- heartbeats ----------------------------------------------------------------------------------
 
-    /** A heartbeat to send when the last one is an hour old and this device's leaf is tagged. */
+    /**
+     * A heartbeat to send when this device's leaf is tagged and it has sent none, its last is past
+     * [nextHeartbeatAt], or its clock went back before the last one. The hour the spec asks for gets
+     * MDK's jitter on top (#4459): 1 to 15 minutes, sampled once per heartbeat sent, so heartbeats
+     * go out 61 to 75 minutes apart and no relay sees an exact hourly beacon.
+     */
     suspend fun heartbeatDue(now: Long): OutboundGroupEvent? {
         val t = trust()
-        if (!t.trustsDeviceGroup || now - t.lastHeartbeatSent < DeviceHeartbeat.INTERVAL_SECS || !ownLeafTagged()) return null
+        if (!t.trustsDeviceGroup || !ownLeafTagged()) return null
+        val last = lastHeartbeatHere(t)
+        if (last != 0L && last <= now && now < nextHeartbeatAt(last)) return null
         return deviceGroupEvent(DeviceHeartbeat.KIND, DeviceHeartbeat.CONTENT, now)
     }
 
-    /** A relay accepted the heartbeat sent at [sentAt]. */
+    /** The heartbeat jitter sampled for the last heartbeat sent: (its time, the jitter). In memory: a restart samples again. */
+    @Volatile
+    private var heartbeatJitter: Pair<Long, Long>? = null
+
+    /** When the heartbeat after one sent at [sentAt] is due: an hour and its jitter later. */
+    private fun nextHeartbeatAt(sentAt: Long): Long {
+        val jitter =
+            heartbeatJitter?.takeIf { it.first == sentAt }?.second
+                ?: sampleSeconds(HEARTBEAT_JITTER_MIN_SECS, HEARTBEAT_JITTER_MAX_SECS).also { heartbeatJitter = sentAt to it }
+        return sentAt + DeviceHeartbeat.INTERVAL_SECS + jitter
+    }
+
+    /**
+     * When this device last sent a heartbeat in the device group it trusts now, 0 when it has sent none
+     * there (it sent its last one in a group it moved out of). A record from before version 3 names no
+     * group: its heartbeat went to the group trusted then.
+     */
+    private fun lastHeartbeatHere(t: DeviceGroupTrust): Long {
+        val group = t.lastHeartbeatGroup
+        return if (group == null || group == t.trustedNostrGroupId) t.lastHeartbeatSent else 0
+    }
+
+    /** A relay accepted the heartbeat sent at [sentAt] in the device group trusted now. */
     suspend fun heartbeatSent(sentAt: Long) {
-        saveTrust(trust().copy(lastHeartbeatSent = sentAt))
+        lock.withLock {
+            val t = trust()
+            saveTrust(t.copy(lastHeartbeatSent = sentAt, lastHeartbeatGroup = t.trustedNostrGroupId))
+        }
+    }
+
+    /** A relay accepted [heartbeat], a heartbeat [heartbeatDue] returned, sent at [sentAt]: counted for the group it went to. */
+    suspend fun heartbeatSent(
+        heartbeat: OutboundGroupEvent,
+        sentAt: Long,
+    ) {
+        lock.withLock {
+            val t = trust()
+            // A heartbeat of a group this device has since moved out of is no heartbeat sent here.
+            if (heartbeat.nostrGroupId != t.trustedNostrGroupId) return@withLock
+            saveTrust(t.copy(lastHeartbeatSent = sentAt, lastHeartbeatGroup = heartbeat.nostrGroupId))
+        }
     }
 
     private suspend fun onHeartbeat(
@@ -1846,7 +1942,15 @@ class MarmotDeviceGroupManager internal constructor(
         val t = trust()
         val prior = t.activity.firstOrNull { it.slot == sender && it.linkedAt == linkedAt }?.lastActivity ?: 0
         if (seen <= prior) return
-        saveTrust(t.copy(activity = t.activity.filterNot { it.slot == sender } + DeviceGroupTrust.Activity(sender, linkedAt, seen)))
+        // A heartbeat that moves last activity later restarts that sibling's inactivity clock when it
+        // is read, not at its own time (`Marking and removing inactive devices`).
+        val clock = t.siblingClocks.firstOrNull { it.slot == sender && it.linkedAt == linkedAt } ?: DeviceGroupTrust.SiblingClock(sender, linkedAt, now)
+        saveTrust(
+            t.copy(
+                activity = t.activity.filterNot { it.slot == sender } + DeviceGroupTrust.Activity(sender, linkedAt, seen),
+                siblingClocks = t.siblingClocks.filterNot { it.slot == sender } + clock.copy(clockFrom = maxOf(clock.clockFrom, now)),
+            ),
+        )
     }
 
     /** A sibling's last activity, for its current roster entry. */
@@ -2333,6 +2437,35 @@ class MarmotDeviceGroupManager internal constructor(
         return SiblingAdd(result, siblingWelcomes(nostrGroupId, result.siblingWelcome, listOf(slot to held), relayUrls, now), emptyList(), group.cipherSuite.id)
     }
 
+    /**
+     * `Adding the new device to chats`: once a link this device approved is made, and while the new
+     * device is active with "add to all my chats" on, add it to every chat this device is in that can
+     * take a same-account Add. Chats it cannot take now (no private KeyPackage yet) are left for a later
+     * pass or a sibling's gap fill.
+     */
+    suspend fun addNewDeviceToChats(
+        slot: HexKey,
+        now: Long,
+    ): List<SiblingAdd> {
+        val t = trust()
+        if (t.approvals.none { it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.MADE }) return emptyList()
+        val entry = roster()?.device(slot) ?: return emptyList()
+        if (entry.status != DeviceStatusV1.ACTIVE || !entry.addToAllChats) return emptyList()
+        val deviceGroupId = t.trustedNostrGroupId
+        return groupManager.activeGroupIds().filter { it != deviceGroupId }.mapNotNull { chat -> addSiblingToChat(chat, slot, now)?.takeIf { it.missing.isEmpty() } }
+    }
+
+    /** When the next paced linked-device chat Add may go ([pacedAddNewDeviceToChats]); null with none owed. */
+    @Volatile
+    private var linkedAddAt: Long? = null
+
+    /** (chat, slot) pairs whose linked-device Add failed, to the time they may be tried again. */
+    private val linkedAddBackoff = HashMap<Pair<HexKey, HexKey>, Long>()
+    private val linkedAddLock = Mutex()
+
+    /** When [pacedAddNewDeviceToChats] may add again after its cooldown; null when it found none owed last time. */
+    fun nextLinkedChatAddAt(): Long? = linkedAddAt
+
     private suspend fun siblingWelcomes(
         chat: HexKey,
         welcome: ByteArray?,
@@ -2361,19 +2494,66 @@ class MarmotDeviceGroupManager internal constructor(
             included.mapNotNull { (slot, held) ->
                 val body = if (ratchetTree != null) perRecipient[held.ref] ?: return@mapNotNull null else welcome
                 val content = SiblingWelcome(version, ownSlot, slot, generation, null, confirmed, held.ref, body, relays, ratchetTree).content()
-                repairs.add(PrivateKeyPackages.Repair(slot, chat, held.ref, held.notAfter, now, content))
-                deviceGroupEvent(SiblingWelcome.KIND, content, now)
+                // No relay has accepted a carrier yet: the time is recorded when one does.
+                repairs.add(PrivateKeyPackages.Repair(slot, chat, held.ref, held.notAfter, 0, content))
+                deviceGroupEvent(SiblingWelcome.KIND, content, now).also { carrierHandedOff(it, slot, held.ref, now) }
             }
         val kps = keyPackages()
         keyPackageStore.save(kps.copy(repairs = kps.repairs.filter { now < it.notAfter } + repairs))
         return events
     }
 
+    /** Sibling Welcome carriers handed to the front end whose publication has no outcome yet, by event id: (target slot, KeyPackageRef) and when. */
+    private val carriersInFlight = HashMap<HexKey, Triple<HexKey, HexKey, Long>>()
+    private val carrierLock = Mutex()
+
+    private suspend fun carrierHandedOff(
+        carrier: OutboundGroupEvent,
+        toSlot: HexKey,
+        ref: HexKey,
+        now: Long,
+    ) = carrierLock.withLock { carriersInFlight[carrier.signedEvent.id] = Triple(toSlot, ref, now) }
+
+    /** Whether a carrier of the Welcome for ([toSlot], [ref]) still waits for its outcome; one older than [CARRIER_OUTCOME_SECS] has ended with none. */
+    private suspend fun carrierUnresolved(
+        toSlot: HexKey,
+        ref: HexKey,
+        now: Long,
+    ): Boolean =
+        carrierLock.withLock {
+            carriersInFlight.entries.removeAll { (_, c) -> now - c.third >= CARRIER_OUTCOME_SECS || now < c.third - CARRIER_OUTCOME_SECS }
+            carriersInFlight.values.any { it.first == toSlot && it.second == ref }
+        }
+
+    /**
+     * The front end's outcome for a device-group event it published: [accepted] when a relay took it
+     * at [at] (this device's clock). For a sibling Welcome carrier this is the time `Resending a
+     * published sibling Welcome` records: the latest acceptance of any carrier of that Welcome, kept
+     * across restarts; a carrier no relay accepted records nothing and leaves the Welcome where it
+     * was. Until a carrier's outcome arrives no other carrier of its Welcome is made. Other events
+     * are ignored.
+     */
+    suspend fun onDeviceGroupEventPublished(
+        eventId: HexKey,
+        accepted: Boolean,
+        at: Long,
+    ) {
+        val carrier = carrierLock.withLock { carriersInFlight.remove(eventId) } ?: return
+        if (!accepted) return
+        lock.withLock {
+            val kps = keyPackages()
+            if (kps.repairs.none { it.toSlot == carrier.first && it.ref == carrier.second && it.publishedAt < at }) return@withLock
+            keyPackageStore.save(kps.copy(repairs = kps.repairs.map { if (it.toSlot == carrier.first && it.ref == carrier.second) it.copy(publishedAt = maxOf(it.publishedAt, at)) else it }))
+        }
+    }
+
     /**
      * `Resending a published sibling Welcome`: a retained Welcome is due again once its target's last
-     * activity is at least 600 s after the carrier went out; it is sent again in a fresh carrier unless
-     * the chat's tree shows the target's leaf has advanced past its KeyPackage (an Update or a Commit),
-     * which completes repair. Returns the carriers to publish.
+     * activity is at least 600 s after a relay last accepted one of its carriers
+     * ([onDeviceGroupEventPublished]); one no carrier of which was accepted is still owed and goes again
+     * at once. It is sent in a fresh carrier unless the chat's tree shows the target's leaf has advanced
+     * past its KeyPackage (an Update or a Commit), which completes repair, and never while an earlier
+     * carrier's outcome is unknown. Returns the carriers to publish.
      */
     suspend fun siblingWelcomeRepairs(now: Long): List<OutboundGroupEvent> {
         if (!ownLeafTagged()) return emptyList()
@@ -2393,13 +2573,13 @@ class MarmotDeviceGroupManager internal constructor(
                     (0 until v.leafCount).mapNotNull { v.leafNode(it) }.firstOrNull { DeviceTagV1.read(it, roster, tagSuite()) == DeviceTagV1.Claim.Device(r.toSlot) }
                 }
             if (leaf != null && leaf.leafNodeSource != LeafNodeSource.KEY_PACKAGE) continue
-            val activity = lastActivity(r.toSlot)
-            if (activity == null || activity < r.publishedAt + REPAIR_AFTER_SECS || now <= r.publishedAt) {
-                kept.add(r)
-                continue
+            kept.add(r)
+            if (carrierUnresolved(r.toSlot, r.ref, now)) continue
+            if (r.publishedAt != 0L) {
+                val activity = lastActivity(r.toSlot)
+                if (activity == null || activity < r.publishedAt + REPAIR_AFTER_SECS || now <= r.publishedAt) continue
             }
-            out.add(deviceGroupEvent(SiblingWelcome.KIND, r.content, now))
-            kept.add(r.copy(publishedAt = now))
+            out.add(deviceGroupEvent(SiblingWelcome.KIND, r.content, now).also { carrierHandedOff(it, r.toSlot, r.ref, now) })
         }
         keyPackageStore.save(keyPackages().copy(repairs = kept))
         return out
@@ -2489,42 +2669,126 @@ class MarmotDeviceGroupManager internal constructor(
             m.requireAccountDevices(chat).also { accountDevicesActivationDue.remove(chat) }
         } catch (e: Exception) {
             Log.w(TAG, "could not turn account-devices on in $chat", e)
-            accountDevicesActivationDue[chat] = now + LINK_CHAT_ADD_FAILURE_BACKOFF_SECS
+            accountDevicesActivationDue[chat] = now + LINKED_ADD_FAILURE_BACKOFF_SECS
             null
         }
     }
 
+    /** [stageInactivity] for a front end that does not tell: every pass counts as fetched. */
+    suspend fun stageInactivity(now: Long): Staged? = stageInactivity(now, fetched = true)
+
     /**
-     * `Marking and removing inactive devices`, simplified to the clock this device keeps: a sibling
-     * whose last activity (or `linked_at`, before any) is 30 days old is set `inactive`; one still
-     * `inactive` at 90 days with "keep while inactive" off is removed with the ordinary removal Commit
-     * (no decision kept, its slot not deleted). This device sets its own entry back to `active` once
-     * its leaf is tagged and it has sent a heartbeat. Null when nothing is due.
+     * `Marking and removing inactive devices`, one pass at [now]. [fetched] is the front end's half of
+     * "caught up": it has fetched every event of the device group its relays hold up to now; this
+     * device adds that it can commit there (the group is `Stable`, so no Commit is missing or
+     * unsettled). Only caught-up passes move the clocks: when more than 24 hours pass between two of
+     * them, or the clock went back, every sibling's clock restarts at the second. A sibling's clock
+     * also restarts when this device first finds its entry, reads a heartbeat that moves its last
+     * activity later, or sees it clear its own mark; it runs from the latest of those, its last
+     * activity and the last restart. On a caught-up pass, at most one Commit is staged: this device's
+     * own entry back to `active` once it has sent a heartbeat since its clocks last restarted; a
+     * sibling `inactive` at 30 days; one still `inactive` at 90 with "keep while inactive" off removed
+     * with the ordinary removal Commit (no decision kept, its slot not deleted). Entries that are
+     * `leaving` or `moved` and slots whose removal this device decided are left alone. Null when
+     * nothing is due. The clocks are kept in [DeviceGroupTrust] (version 3).
      */
-    suspend fun stageInactivity(now: Long): Staged? =
+    suspend fun stageInactivity(
+        now: Long,
+        fetched: Boolean,
+    ): Staged? =
         lock.withLock {
             val roster = roster() ?: return@withLock null
-            val t = trust()
+            val t0 = trust()
+            val nostrId = t0.trustedNostrGroupId ?: return@withLock null
+            if (t0.unlinked) return@withLock null
+            // Every sibling entry the roster lists has a clock from when this device first found it.
+            var t = trackSiblingClocks(t0, roster, now)
+            val m = manager
+            val caughtUp = fetched && deviceGroup()?.isLocalMember() == true && (m == null || m.lifecycle(nostrId) == GroupLifecycleState.STABLE)
+            if (!caughtUp) {
+                if (t != t0) saveTrust(t)
+                return@withLock null
+            }
+            val prior = t.inactivityClock
+            val clock =
+                if (prior != null && prior.caughtUpAt <= now && now - prior.caughtUpAt <= RUNNING_GAP_SECS) {
+                    DeviceGroupTrust.InactivityClock(now, prior.restartedAt)
+                } else {
+                    DeviceGroupTrust.InactivityClock(now, now)
+                }
+            // A mark seen cleared restarts that sibling's clock: only the sibling clears its own mark.
+            val clocks =
+                t.siblingClocks.map { c ->
+                    val entry = roster.device(c.slot)?.takeIf { it.linkedAt == c.linkedAt } ?: return@map c
+                    val marked = entry.status == DeviceStatusV1.INACTIVE
+                    when {
+                        marked && !c.markedInactive -> c.copy(markedInactive = true)
+                        !marked && c.markedInactive -> c.copy(markedInactive = false, clockFrom = maxOf(c.clockFrom, now))
+                        else -> c
+                    }
+                }
+            t = t.copy(siblingClocks = clocks, inactivityClock = clock)
+            saveClocks(t)
+
             roster.device(ownSlot)?.let { own ->
-                if (own.status == DeviceStatusV1.INACTIVE && t.lastHeartbeatSent > 0 && ownLeafTagged()) {
+                val sent = lastHeartbeatHere(t)
+                if (own.status == DeviceStatusV1.INACTIVE && sent > 0 && sent >= clock.restartedAt && ownLeafTagged()) {
                     return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(own.copy(status = DeviceStatusV1.ACTIVE))))
                 }
             }
             val made = madeSlots()
+            val decided = t.removalDecisions.mapTo(HashSet()) { it.slot }
             for (d in roster.devices) {
-                if (d.slot == ownSlot || d.slot !in made) continue
-                val since = maxOf(d.linkedAt, lastActivity(d.slot) ?: 0)
-                if (d.status == DeviceStatusV1.ACTIVE && now - since >= INACTIVE_AFTER_SECS) {
+                if (d.slot == ownSlot || d.slot !in made || d.slot in decided) continue
+                val c = t.siblingClocks.firstOrNull { it.slot == d.slot && it.linkedAt == d.linkedAt } ?: continue
+                val since = maxOf(c.firstSeenAt, lastActivityOf(t, d.slot, d.linkedAt), c.clockFrom, clock.restartedAt)
+                val age = now - since
+                if (d.status == DeviceStatusV1.ACTIVE && age >= INACTIVE_AFTER_SECS) {
+                    // Seen marked by this device: a mark a fork drops reads as a clear and postpones the next.
+                    saveTrust(t.copy(siblingClocks = t.siblingClocks.map { if (it === c) it.copy(markedInactive = true) else it }))
                     return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(d.copy(status = DeviceStatusV1.INACTIVE))))
                 }
-                if (d.status == DeviceStatusV1.INACTIVE && !d.keepWhileInactive && now - since >= REMOVE_INACTIVE_AFTER_SECS) {
-                    val nostrId = checkNotNull(t.trustedNostrGroupId)
+                if (d.status == DeviceStatusV1.INACTIVE && !d.keepWhileInactive && age >= REMOVE_INACTIVE_AFTER_SECS) {
                     val leaf = deviceGroup()?.view()?.let { leafOfKey(it, d.tagSignatureKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(d.slot) }?.first
                     return@withLock stageRosterUpdate(listOfNotNull(leaf), listOf(RosterOperationV1.RemoveDevice(d.slot), RosterOperationV1.SetRejectedSlot(RejectedSlotV1(d.slot, RejectionReasonV1.REMOVED, now, d.tagSignatureKey))))
                 }
             }
             return@withLock null
         }
+
+    /** [t] with a clock for exactly the sibling entries [roster] lists: a new entry, or a slot linked again, is first found [now]. */
+    private fun trackSiblingClocks(
+        t: DeviceGroupTrust,
+        roster: DeviceRosterV1,
+        now: Long,
+    ): DeviceGroupTrust {
+        val siblings = roster.devices.filter { it.slot != ownSlot }
+        val clocks =
+            siblings.map { d ->
+                t.siblingClocks.firstOrNull { it.slot == d.slot && it.linkedAt == d.linkedAt } ?: DeviceGroupTrust.SiblingClock(d.slot, d.linkedAt, now)
+            }
+        return if (clocks.toSet() == t.siblingClocks.toSet()) t else t.copy(siblingClocks = clocks)
+    }
+
+    /** Saves [next] unless only its caught-up time moved since the record last written, and by less than [CLOCK_SAVE_EVERY_SECS]: a stale one only reads a gap as longer. */
+    private suspend fun saveClocks(next: DeviceGroupTrust) {
+        val stored = persisted
+        val storedClock = stored?.inactivityClock
+        val nextClock = next.inactivityClock
+        val onlyCaughtUpMoved =
+            storedClock != null &&
+                nextClock != null &&
+                nextClock.restartedAt == storedClock.restartedAt &&
+                nextClock.caughtUpAt - storedClock.caughtUpAt in 0 until CLOCK_SAVE_EVERY_SECS &&
+                next.copy(inactivityClock = storedClock) == stored
+        if (onlyCaughtUpMoved) cached = next else saveTrust(next)
+    }
+
+    private fun lastActivityOf(
+        t: DeviceGroupTrust,
+        slot: HexKey,
+        linkedAt: Long,
+    ): Long = t.activity.firstOrNull { it.slot == slot && it.linkedAt == linkedAt }?.lastActivity ?: 0
 
     private suspend fun onSiblingWelcome(
         sender: HexKey,
@@ -3228,12 +3492,6 @@ class MarmotDeviceGroupManager internal constructor(
 
     // ---- approver's post-link Adds (`Adding the new device to chats`) ---------------------------------
 
-    /** When the approver may make its next post-link Add of each new device: 2 to 10 s after the last (MDK). */
-    private val nextLinkAddAt = HashMap<HexKey, Long>()
-
-    /** (chat, device) Adds that failed, and until when they wait: a failing chat does not hold the others back. */
-    private val linkAddFailedUntil = HashMap<Pair<HexKey, HexKey>, Long>()
-
     /** Whether [chat] can take a Commit from this device now: no own Commit queued, in flight or settling. */
     private suspend fun chatQuiet(chat: HexKey): Boolean {
         val m = manager ?: return true
@@ -3243,23 +3501,25 @@ class MarmotDeviceGroupManager internal constructor(
     /**
      * `Adding the new device to chats`: once a link this device approved is made, and while the new
      * device is active with "add to all my chats" on, add it to the chats this device is in that can
-     * take a same-account Add, for [LINK_CHAT_ADD_SECS] after the link was made. One Add a call, then
-     * a 2 to 10 s pause; a chat whose Add failed waits [LINK_CHAT_ADD_FAILURE_BACKOFF_SECS]; a chat
+     * take a same-account Add, for [LINK_CHAT_ADD_SECS] after the link was made, paced as MDK #4459
+     * paces it: one Add a call, then a 2 to 10 s cooldown ([nextLinkedChatAddAt]); a chat whose Add
+     * failed waits [LINKED_ADD_FAILURE_BACKOFF_SECS], so it never holds the others back; a chat
      * with this device's own Commit still settling, or where another linked device holds a live
      * gap-fill claim for the new device, waits too (MDK `linked_device_chats.rs`). Chats go in
      * [chatOrder] first (the chat list's order), then the rest. A chat with no private KeyPackage yet
      * waits for stock ([keyPackageRequestsDue] asks for it).
      */
-    suspend fun addNewDeviceToChats(
+    suspend fun pacedAddNewDeviceToChats(
         slot: HexKey,
         now: Long,
-    ): List<SiblingAdd> = addNewDeviceToChats(slot, now, emptyList())
+    ): List<SiblingAdd> = pacedAddNewDeviceToChats(slot, now, emptyList())
 
-    suspend fun addNewDeviceToChats(
+    suspend fun pacedAddNewDeviceToChats(
         slot: HexKey,
         now: Long,
         chatOrder: List<HexKey>,
     ): List<SiblingAdd> {
+        linkedAddAt?.let { if (now < it) return emptyList() }
         val t = trust()
         val approval = t.approvals.firstOrNull { it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.MADE } ?: return emptyList()
         val roster = roster() ?: return emptyList()
@@ -3272,13 +3532,12 @@ class MarmotDeviceGroupManager internal constructor(
                 ?.madeAt
                 ?.takeIf { it > 0 } ?: approval.linkedAt
         if (now >= madeAt + LINK_CHAT_ADD_SECS) return emptyList()
-        if (now < (nextLinkAddAt[slot] ?: 0)) return emptyList()
-        linkAddFailedUntil.entries.removeAll { it.value <= now }
+        linkedAddLock.withLock { linkedAddBackoff.entries.removeAll { (_, until) -> now >= until || until - now > LINKED_ADD_FAILURE_BACKOFF_SECS } }
         val deviceGroupId = t.trustedNostrGroupId
         val active = groupManager.activeGroupIds().filter { it != deviceGroupId }
         val ordered = chatOrder.filter { it in active } + active.filter { it !in chatOrder }
         for (chat in ordered) {
-            if ((linkAddFailedUntil[chat to slot] ?: 0) > now) continue
+            if (linkedAddLock.withLock { linkedAddBackoff.containsKey(chat to slot) }) continue
             val group = groupManager.getGroup(chat) ?: continue
             val mlsId = group.groupId.toHexKey()
             if (chatHoldsDevice(chat, slot, roster)) continue
@@ -3290,8 +3549,8 @@ class MarmotDeviceGroupManager internal constructor(
                     addSiblingToChat(chat, slot, now)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    linkAddFailedUntil[chat to slot] = now + LINK_CHAT_ADD_FAILURE_BACKOFF_SECS
-                    Log.w(TAG, "could not add a new device to $chat", e)
+                    Log.w(TAG, "could not add the linked device ${slot.take(8)} to $chat; trying the next chat", e)
+                    linkedAddLock.withLock { linkedAddBackoff[chat to slot] = now + LINKED_ADD_FAILURE_BACKOFF_SECS }
                     null
                 } ?: continue
             if (add.missing.isNotEmpty()) {
@@ -3299,9 +3558,10 @@ class MarmotDeviceGroupManager internal constructor(
                 continue
             }
             stockWaits[slot to add.ciphersuite]?.remove(mlsId)
-            nextLinkAddAt[slot] = now + Random.nextLong(LINK_CHAT_ADD_PACE_MIN_SECS, LINK_CHAT_ADD_PACE_MAX_SECS + 1)
+            linkedAddAt = now + sampleSeconds(LINKED_ADD_COOLDOWN_MIN_SECS, LINKED_ADD_COOLDOWN_MAX_SECS)
             return listOf(add)
         }
+        linkedAddAt = null
         return emptyList()
     }
 
@@ -4743,11 +5003,46 @@ class MarmotDeviceGroupManager internal constructor(
         const val BROADCAST_INTERVAL_SECS = 24 * 3600L
         const val REQUEST_ANSWER_INTERVAL_SECS = 3600L
 
-        /** A sibling Welcome is due again once its target ran this long after the carrier went out. */
+        /** A sibling Welcome is due again once its target ran this long after a relay accepted its carrier. */
         const val REPAIR_AFTER_SECS = 600L
 
+        /** A carrier handed to the front end with no outcome reported this long after has ended with no accepted target. */
+        const val CARRIER_OUTCOME_SECS = 3600L
+
+        /** A sibling's inactivity clock marks it `inactive` once it has run this long. */
         const val INACTIVE_AFTER_SECS = 30 * 24 * 3600L
+
+        /** A sibling still `inactive` is removed once its clock has run this long. */
         const val REMOVE_INACTIVE_AFTER_SECS = 90 * 24 * 3600L
+
+        /** The longest gap between two caught-up passes that still counts as running time. */
+        const val RUNNING_GAP_SECS = 24 * 3600L
+
+        /** The caught-up time is written at most this often when nothing else changed. */
+        private const val CLOCK_SAVE_EVERY_SECS = 600L
+
+        /** MDK #4459: heartbeats go out an hour plus this jitter after the last (61 to 75 minutes). */
+        const val HEARTBEAT_JITTER_MIN_SECS = 60L
+        const val HEARTBEAT_JITTER_MAX_SECS = 15 * 60L
+
+        /** MDK #4459: after a linked-device chat Add, the next waits this long while more are owed. */
+        const val LINKED_ADD_COOLDOWN_MIN_SECS = 2L
+        const val LINKED_ADD_COOLDOWN_MAX_SECS = 10L
+
+        /** MDK #4459: a linked-device chat Add that failed is not tried again in that chat for this long. */
+        const val LINKED_ADD_FAILURE_BACKOFF_SECS = 60L
+
+        /** A uniformly random whole number of seconds in [min]..[max]. */
+        internal fun sampleSeconds(
+            min: Long,
+            max: Long,
+        ): Long {
+            val span = max - min + 1
+            val bytes = RandomInstance.bytes(8)
+            var r = 0L
+            for (b in bytes) r = (r shl 8) or (b.toLong() and 0xff)
+            return min + (r and Long.MAX_VALUE) % span
+        }
 
         /** Epochs whose sender claims are kept for late app events, as many as past epochs are retained. */
         private const val EPOCH_CLAIMS_KEPT = 16
@@ -4761,13 +5056,6 @@ class MarmotDeviceGroupManager internal constructor(
 
         /** How long after a link is made its approver keeps adding the new device to chats (MDK `LINK_CHAT_ADD_SECS`). */
         const val LINK_CHAT_ADD_SECS = 7 * 24 * 3600L
-
-        /** The pause between two post-link Adds (MDK `LINK_CHAT_ADD_PACE_*`). */
-        const val LINK_CHAT_ADD_PACE_MIN_SECS = 2L
-        const val LINK_CHAT_ADD_PACE_MAX_SECS = 10L
-
-        /** How long a (chat, device) whose post-link Add failed waits (MDK). */
-        const val LINK_CHAT_ADD_FAILURE_BACKOFF_SECS = 60L
 
         /** How long after its last activity a link's approver still counts as active: two heartbeat intervals with jitter (MDK). */
         const val APPROVER_ACTIVE_SECS = 150 * 60L

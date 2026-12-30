@@ -174,11 +174,11 @@ class DeviceGroupMembershipTest {
     fun theApproverAddsOneChatAPassPacedSecondsApart() =
         runBlocking<Unit> {
             val (a, b, chats) = chatsOfA(3)
-            val first = a.groups.addNewDeviceToChats(b.slot(), now)
+            val first = a.groups.pacedAddNewDeviceToChats(b.slot(), now)
             assertEquals(1, first.size, "one Add a pass")
-            assertTrue(a.groups.addNewDeviceToChats(b.slot(), now).isEmpty(), "the next waits its cooldown")
-            assertTrue(a.groups.addNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_PACE_MIN_SECS - 1).isEmpty())
-            val second = a.groups.addNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_PACE_MAX_SECS)
+            assertTrue(a.groups.pacedAddNewDeviceToChats(b.slot(), now).isEmpty(), "the next waits its cooldown")
+            assertTrue(a.groups.pacedAddNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINKED_ADD_COOLDOWN_MIN_SECS - 1).isEmpty())
+            val second = a.groups.pacedAddNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINKED_ADD_COOLDOWN_MAX_SECS)
             assertEquals(1, second.size)
             assertNotEquals(
                 first
@@ -191,7 +191,7 @@ class DeviceGroupMembershipTest {
                     .nostrGroupId,
             )
             // The order a front end passes (its chat list) is the order of the Adds.
-            val third = a.groups.addNewDeviceToChats(b.slot(), now + 2 * MarmotDeviceGroupManager.LINK_CHAT_ADD_PACE_MAX_SECS, chats.reversed())
+            val third = a.groups.pacedAddNewDeviceToChats(b.slot(), now + 2 * MarmotDeviceGroupManager.LINKED_ADD_COOLDOWN_MAX_SECS, chats.reversed())
             assertEquals(1, third.size)
             assertEquals(
                 chats.toSet(),
@@ -209,8 +209,8 @@ class DeviceGroupMembershipTest {
     fun noAddsOnceTheLinksWeekIsOver() =
         runBlocking<Unit> {
             val (a, b, _) = chatsOfA(1)
-            assertTrue(a.groups.addNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_SECS).isEmpty())
-            assertEquals(1, a.groups.addNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_SECS - 1).size)
+            assertTrue(a.groups.pacedAddNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_SECS).isEmpty())
+            assertEquals(1, a.groups.pacedAddNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINK_CHAT_ADD_SECS - 1).size)
         }
 
     @Test
@@ -222,7 +222,7 @@ class DeviceGroupMembershipTest {
             val leaf = KeyPackageUtils.decodeKeyPackage(Base64.decode(b.manager.generateKeyPackageEvent(relays = emptyList()).content)).leafNode
             assertEquals(DeviceTagV1.Claim.Device(b.slot()), DeviceTagV1.read(leaf, a.groups.roster()!!))
             a.groups.onSelfRemoved(chat, listOf(leaf))
-            assertTrue(a.groups.addNewDeviceToChats(b.slot(), now).isEmpty())
+            assertTrue(a.groups.pacedAddNewDeviceToChats(b.slot(), now).isEmpty())
             assertNull(a.groups.addSiblingToChat(chat, b.slot(), now))
             assertTrue(
                 a.groups
