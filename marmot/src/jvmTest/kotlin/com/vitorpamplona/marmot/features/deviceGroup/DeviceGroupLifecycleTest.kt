@@ -84,6 +84,7 @@ class DeviceGroupLifecycleTest {
     ) {
         val signer = NostrSignerInternal(keys)
         val relay = Relay()
+        val epochClaims = InMemoryDeviceGroupEpochClaimsStore()
         val manager =
             MarmotManager(
                 signer,
@@ -91,7 +92,7 @@ class DeviceGroupLifecycleTest {
                 SnapshotMessageStore(),
                 SnapshotBundleStore(),
                 publisher = relay,
-                deviceGroupConfig = if (deviceGroups) MarmotDeviceGroupConfig(InMemoryDeviceGroupTrustStore(), InMemoryPrivateKeyPackageStore(), relays) else null,
+                deviceGroupConfig = if (deviceGroups) MarmotDeviceGroupConfig(InMemoryDeviceGroupTrustStore(), InMemoryPrivateKeyPackageStore(), relays, epochClaimsStore = epochClaims) else null,
             )
         val groups get() = manager.deviceGroups!!
 
@@ -211,6 +212,20 @@ class DeviceGroupLifecycleTest {
             // It links again only as a new sign-in, after deleting its local state.
             val link = ConfirmedLink("01".repeat(32), "02".repeat(32), "03".repeat(32), "04".repeat(16), "05".repeat(32), a.slot())
             assertFailsWith<IllegalStateException> { b.groups.recordLink(link, now) }
+        }
+
+    @Test
+    fun anUnlinkedDeviceForgetsTheDeviceGroupsEpochClaims() =
+        runBlocking<Unit> {
+            val (a, b, deviceGroup) = linkedPair()
+            assertNotNull(b.epochClaims.load())
+
+            val remove = a.groups.stageRemoveDevice(b.slot(), now)
+            a.groups.applyStaged(remove)
+            b.groups.processCommit(deviceGroup, remove.framedCommitBytes)
+            assertTrue(b.manager.isUnlinkedDevice())
+            // The sender claims named the account's devices in a group this device is out of.
+            assertNull(b.epochClaims.load())
         }
 
     @Test
