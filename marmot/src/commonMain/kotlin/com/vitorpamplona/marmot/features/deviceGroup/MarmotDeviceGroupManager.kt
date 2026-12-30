@@ -68,6 +68,7 @@ import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
+import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageSlots
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.marmot.protocolCore.GroupLifecycleState
@@ -87,12 +88,14 @@ import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.mls.tree.Extension
 import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.mls.tree.LeafNodeSource
+import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.nip01Core.signers.eventTemplate
+import com.vitorpamplona.quartz.nip09Deletions.DeletionRequestEvent
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
@@ -433,7 +436,8 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
             loadOutbox()
-            outbox
+            // `On the removed device`: an unlinked device sends nothing more, its queued answers included.
+            if (cached?.unlinked == true) emptyList() else outbox
         }
 
     /**
@@ -955,7 +959,7 @@ class MarmotDeviceGroupManager internal constructor(
             )
         val nostrHex = nostrId.toHexKey()
         if (manager != null) manager.adoptCreatedDeviceGroup(nostrHex, group) else groupManager.adoptGroup(nostrHex, group)
-        saveTrust(trust().copy(trustedGroupId = f.groupId.toHexKey(), trustedNostrGroupId = nostrHex, tagSigningSeed = f.tagSeed.toHexKey(), ownRejections = emptyList()))
+        saveTrust(trust().copy(trustedGroupId = f.groupId.toHexKey(), trustedNostrGroupId = nostrHex, tagSigningSeed = f.tagSeed.toHexKey()))
         founding = null
         return nostrHex
     }
@@ -977,7 +981,14 @@ class MarmotDeviceGroupManager internal constructor(
         link: ConfirmedLink,
         now: Long,
     ) {
-        saveTrust(trust().copy(pendingLink = DeviceGroupTrust.PendingLink(link, now + LINK_WAIT_SECS)))
+        val t = trust()
+        // `On the removed device`: it links again only as a new sign-in, after deleting its state.
+        check(!t.unlinked) { "An unlinked device links again only after deleting its local state" }
+        if (t.pendingLink != null && t.pendingLink.link.sessionId != link.sessionId) {
+            // `Joining`: confirming a newer link replaces the one before, whose Welcome is refused from now on.
+            Log.d(TAG) { "a newer link replaces the pending one of session ${t.pendingLink.link.sessionId.take(8)}" }
+        }
+        saveTrust(t.copy(pendingLink = DeviceGroupTrust.PendingLink(link, now + LINK_WAIT_SECS)))
     }
 
     /** A Cancel for the link's session withdraws the link, unless its Welcome already joined. */
@@ -998,6 +1009,7 @@ class MarmotDeviceGroupManager internal constructor(
     ): HexKey {
         val t = trust()
         val pending = checkNotNull(t.pendingLink) { "No link waits for a Welcome" }
+        check(!t.unlinked) { "An unlinked device accepts no Welcome" }
         check(now < pending.waitUntil) { "The link's wait has ended" }
         check(bundle.keyPackage.reference().toHexKey() == pending.link.keyPackageRef) { "The Welcome is not for the link's KeyPackage" }
         val joined = MlsGroup.processWelcome(welcomeBytes, bundle, DeviceGroupLinkJoinPolicy(pending.link))
@@ -1241,6 +1253,9 @@ class MarmotDeviceGroupManager internal constructor(
         lock.withLock {
             val entry = checkNotNull(roster()?.device(slot)) { "The roster does not list that device" }
             loadWork()
+            // MDK `edit_linked_device`: an edit waits while the device group cannot take a Commit of
+            // this device, and a lost edit of the slot is resolved against the roster first.
+            requireDeviceGroupTakesCommit()
             val wantLabel = label ?: entry.label
             val wantSettings = settings?.invoke(entry.settings) ?: entry.settings
             if (entry.label == wantLabel && entry.settings == wantSettings) {
@@ -1397,6 +1412,8 @@ class MarmotDeviceGroupManager internal constructor(
         lock.withLock {
             val entry = checkNotNull(roster()?.device(ownSlot)) { "The roster does not list this device" }
             check(entry.tagSignatureKey != null && ownLeafTagged()) { "A device whose link is not made signs out on its own" }
+            check(hasActiveSibling()) { "With no other active or inactive device, this device signs out on its own" }
+            signingOut = true
             return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(status = DeviceStatusV1.LEAVING))))
         }
 
@@ -1573,13 +1590,18 @@ class MarmotDeviceGroupManager internal constructor(
         // Every slot a roster this device applied holds as removed, for sign-ins (MDK 2d509151).
         val removed = t.removedSlots.associateBy { it.slot }.toMutableMap()
         roster.rejectedSlots.filter { it.reason == RejectionReasonV1.REMOVED }.forEach { r -> removed[r.slot] = DeviceGroupTrust.SlotTime(r.slot, maxOf(removed[r.slot]?.time ?: 0, r.rejectedAt)) }
-        val decisions = t.removalDecisions.filter { roster.device(it.slot) != null }
+        // `The removal Commit`: a decision is kept while this device trusts the device group, and the
+        // removal made again whenever the roster lists the slot ([stageRemovalRedrive]).
+        val decisions = t.removalDecisions
         // A rejection is forgotten once the roster holds the slot as a device.
         val rejections = t.ownRejections.filter { roster.device(it.slot) == null }
         val next = t.copy(approvals = approvals, removedSlots = removed.values.sortedBy { it.slot }, removalDecisions = decisions, ownRejections = rejections)
         if (next != t) saveTrust(next)
         recordLinksMade(approvals)
-        if (rosterMoved) dropKeyPackagesOfGoneSlots(roster)
+        if (rosterMoved) {
+            dropKeyPackagesOfGoneSlots(roster)
+            observeRoster(roster, TimeUtils.now())
+        }
     }
 
     /**
@@ -1595,9 +1617,11 @@ class MarmotDeviceGroupManager internal constructor(
         val linkFailed = roster != null && roster.device(t.ownSlot) == null && roster.rejectedSlot(t.ownSlot) == null && t.linkedKeyPackageRef != null
         t.trustedNostrGroupId?.let { discard(it) }
         // A move still pending keeps going: its destination is another group (`Failure`).
-        val reset = DeviceGroupTrust(ownSlot = t.ownSlot, unlinked = !linkFailed, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots, move = t.move)
+        // `Removed while signing out`: a device that started signing out is not unlinked.
+        val reset = DeviceGroupTrust(ownSlot = t.ownSlot, unlinked = !linkFailed && !signingOut, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots, move = t.move)
         saveTrust(reset)
         keyPackageStore.save(PrivateKeyPackages())
+        resetLifecycle()
         Log.w(TAG) { if (linkFailed) "linking this device failed" else "this device was unlinked from its account" }
     }
 
@@ -1694,6 +1718,8 @@ class MarmotDeviceGroupManager internal constructor(
         inventoryClosed = 0
         inventoryExpiresAt = 0
         saveInventory()
+        // The old roster's keys read tags under the old group's leaf tag key: none applies here.
+        resetLifecycle()
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
         // Destination activation broadcasts the small state and asks the new siblings for theirs.
         if (manager != null) broadcastDueInternal(TimeUtils.now(), start = true, persistToOutbox = true)
@@ -1802,6 +1828,8 @@ class MarmotDeviceGroupManager internal constructor(
             discarded?.let { discard(it) }
             saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
             keyPackageStore.save(PrivateKeyPackages())
+            resetLifecycle()
+            signingOut = false
             founding = null
             unqueuedKeyPackages.clear()
             claims.clear()
@@ -1819,23 +1847,39 @@ class MarmotDeviceGroupManager internal constructor(
         clearEpochClaims()
     }
 
-    /** `Removing it from chats`: this account's leaves of gone slots, out of every chat requiring `0x800d`. */
+    /**
+     * `Removing it from chats`, every pass and on every device that trusts the device group: this
+     * account's leaves of gone slots ([goneLeaves]), out of every chat requiring `0x800d`, with one
+     * same-account Commit per chat. A chat that cannot take a Commit of this device now is skipped
+     * and tried again on a later pass. Publish nothing more: each Commit already went out.
+     */
     suspend fun removeGoneDevicesFromChats(): List<OutboundGroupEvent> {
         val m = manager ?: return emptyList()
-        val deviceGroupId = trust().trustedNostrGroupId ?: return emptyList()
+        val t = trust()
+        if (t.unlinked) return emptyList()
+        val deviceGroupId = t.trustedNostrGroupId ?: return emptyList()
+        val roster = roster() ?: return emptyList()
+        val keys = goneSlotKeys(roster, settled = m.lifecycle(deviceGroupId) == GroupLifecycleState.STABLE)
         val out = ArrayList<OutboundGroupEvent>()
+        val seen = HashSet<HexKey>()
         for (chat in groupManager.activeGroupIds()) {
-            if (chat == deviceGroupId) continue
+            if (chat == deviceGroupId || isOwnDeviceGroup(chat)) continue
             val group = groupManager.getGroup(chat) ?: continue
             if (!AccountDevicesV1.isRequired(group.view().extensions)) continue
-            val gone = leafClaims(chat).filter { it.second is DeviceTagV1.Claim.RemovedSlot }.map { it.first }
+            val gone = goneLeaves(chat, roster, keys)
             if (gone.isEmpty()) continue
+            seen.addAll(gone.values)
+            // A chat busy with another Commit takes this one on a later pass (MDK `OwnLeafRemoval::Busy`).
+            if (m.lifecycle(chat) != GroupLifecycleState.STABLE) continue
             try {
-                out.add(m.removeOwnAccountDevices(chat, gone))
+                out.add(m.removeOwnAccountDevices(chat, gone.keys))
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.w(TAG, "could not remove a gone device's leaves from $chat", e)
             }
         }
+        // A leftover still found in a chat keeps its slot's keys another 30 days (mdk#3679).
+        if (seen.isNotEmpty()) touchKeptKeys(seen, TimeUtils.now())
         return out
     }
 
@@ -2326,7 +2370,8 @@ class MarmotDeviceGroupManager internal constructor(
         return runCatching {
             val kp = KeyPackageBundleCodec.decode(bundle).keyPackage
             val advertised = AccountDevicesV1.advertised(kp.leafNode.extensions)
-            val expected = m.supportedComponents - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+            // What a KeyPackage minted now advertises: 0x8010 only while a ReInit target suite runs.
+            val expected = CurrentProfileGroupFactory.withReInitAdvertisement(m.supportedComponents, m.supportedCiphersuites) - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
             advertised.containsAll(expected) && (!m.keyPackageRotationManager.advertiseRatchetTreeReference || MarmotCapabilities.joinsFromTreeReference(kp))
         }.getOrDefault(true)
     }
@@ -2399,7 +2444,9 @@ class MarmotDeviceGroupManager internal constructor(
                 d.slot in made &&
                 (d.status == DeviceStatusV1.ACTIVE || d.status == DeviceStatusV1.INACTIVE) &&
                 (!requireAddToAll || d.addToAllChats) &&
-                t.approvals.none { it.slot == d.slot && it.outcome != DeviceGroupTrust.Outcome.MADE }
+                t.approvals.none { it.slot == d.slot && it.outcome != DeviceGroupTrust.Outcome.MADE } &&
+                // A removal this device decided and has not carried out keeps the device out (MDK `device_removal`).
+                t.removalDecisions.none { it.slot == d.slot }
         }
     }
 
@@ -2999,6 +3046,26 @@ class MarmotDeviceGroupManager internal constructor(
         if (founded && s.held("$mlsId/invite/$gen") == null) s = s.merge(SmallStateItem.Invite(mlsId, gen, accept = true, version = 1)).first
         syncStore.save(s)
         if (declined(mlsId)) applyDecline(nostrGroupId)
+    }
+
+    /**
+     * [successor] continues [predecessor] after a ReInit (`protocol-core/reinit.md`): it is admitted
+     * with the predecessor's acceptance ([accepted]: the account founded, accepted or was never asked
+     * about the predecessor), and the siblings that left the predecessor themselves count as gone from
+     * the successor too, so no automatic Add brings them back.
+     */
+    suspend fun onChatReinitialized(
+        predecessor: HexKey,
+        successor: HexKey,
+        accepted: Boolean,
+    ) = withOutboxNotifyLock {
+        onChatAdmittedLocked(successor, founded = accepted)
+        val oldMls = groupManager.getGroup(predecessor)?.groupId?.toHexKey() ?: return@withOutboxNotifyLock
+        val newMls = groupManager.getGroup(successor)?.groupId?.toHexKey() ?: return@withOutboxNotifyLock
+        val left = membership().selfRemoved.filter { it.chat == oldMls }
+        if (left.isNotEmpty()) {
+            saveMembership { mm -> mm.copy(selfRemoved = (mm.selfRemoved + left.map { DeviceGroupMembership.SelfRemoved(newMls, it.slot) }).distinct()) }
+        }
     }
 
     /**
@@ -5110,6 +5177,359 @@ class MarmotDeviceGroupManager internal constructor(
         return leafExtensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + dictionary.toExtension()
     }
 
+    // =================================================================================================
+    // Lifecycle: unlinked, removal decisions, gone devices, slot deletion, sign-out, rejections
+    // (`device-group.md` "Removing a device", "Signing out", "Answers"; MDK 0.24 `device_removal.rs`,
+    // `sign_out.rs`, `sign_ins.rs`)
+    // =================================================================================================
+
+    /**
+     * Where this device keeps its [DeviceGroupLifecycle] (kept tag keys, withdrawn slots). In memory
+     * unless the app sets one before any ingest; an app's store encrypts it at rest.
+     */
+    @Volatile
+    var lifecycleStore: DeviceGroupLifecycleStore = InMemoryDeviceGroupLifecycleStore()
+        set(value) {
+            field = value
+            lifecycleCache = null
+        }
+
+    @Volatile
+    private var lifecycleCache: DeviceGroupLifecycle? = null
+    private val lifecycleLock = Mutex()
+
+    private suspend fun lifecycle(): DeviceGroupLifecycle = lifecycleCache ?: (lifecycleStore.load() ?: DeviceGroupLifecycle()).also { lifecycleCache = it }
+
+    private suspend fun saveLifecycle(next: DeviceGroupLifecycle) {
+        lifecycleStore.save(next)
+        lifecycleCache = next
+    }
+
+    private suspend fun resetLifecycle() = lifecycleLock.withLock { saveLifecycle(DeviceGroupLifecycle()) }
+
+    /** What [lifecycleStore] holds now, for tests and diagnostics. */
+    suspend fun lifecycleRecord(): DeviceGroupLifecycle = lifecycleLock.withLock { lifecycle() }
+
+    /**
+     * This device started signing out ([stageSignOut], [beginSignOut]): a removal that reaches it now
+     * does not unlink it (`Removed while signing out`). Memory only, as MDK's `SigningOut` mark: the
+     * sign-out deletes the account's state before a restart could need it.
+     */
+    @Volatile
+    private var signingOut = false
+
+    /**
+     * `On the removed device`: the device group removed this device, and it acts for the account no
+     * more until it deletes its local state: no Commit, no message, no Welcome, no pairing answer and
+     * no KeyPackage. `MarmotManager` refuses all of them while this holds.
+     */
+    suspend fun isUnlinked(): Boolean = (cached ?: trustStore.load())?.unlinked == true
+
+    /** How this device signs out (`Signing out`). */
+    enum class SignOutRoute {
+        /** It trusts a device group, its link is made, and another device is `active` or `inactive`. */
+        THROUGH_SIBLINGS,
+
+        /** It leaves every chat itself, then deletes its slots. */
+        ON_ITS_OWN,
+
+        /** It was unlinked: it leaves no group and deletes no slot, only its local state. */
+        UNLINKED,
+    }
+
+    suspend fun signOutRoute(): SignOutRoute {
+        if (isUnlinked()) return SignOutRoute.UNLINKED
+        val entry = roster()?.device(ownSlot) ?: return SignOutRoute.ON_ITS_OWN
+        if (entry.tagSignatureKey == null || !ownLeafTagged() || !hasActiveSibling()) return SignOutRoute.ON_ITS_OWN
+        return SignOutRoute.THROUGH_SIBLINGS
+    }
+
+    /** The sign-out started, whichever route it takes: a removal from now on does not unlink this device. */
+    fun beginSignOut() {
+        signingOut = true
+    }
+
+    /** Whether the roster lists a device other than this one as `active` or `inactive`. */
+    private suspend fun hasActiveSibling(): Boolean = roster()?.devices.orEmpty().any { it.slot != ownSlot && (it.status == DeviceStatusV1.ACTIVE || it.status == DeviceStatusV1.INACTIVE) }
+
+    /**
+     * `Through its siblings`, step 2: the chats a sibling takes this device out of, which it does not
+     * leave itself: those requiring `0x800d` where its own leaf's tag reads as its slot and another
+     * leaf's as a device the roster lists `active` or `inactive`. It leaves every other chat.
+     */
+    suspend fun chatsLeftToSiblings(): Set<HexKey> {
+        val roster = roster() ?: return emptySet()
+        val deviceGroupId = trust().trustedNostrGroupId ?: return emptySet()
+        val siblings = roster.devices.filter { it.slot != ownSlot && (it.status == DeviceStatusV1.ACTIVE || it.status == DeviceStatusV1.INACTIVE) }.mapTo(HashSet()) { it.slot }
+        val out = HashSet<HexKey>()
+        for (chat in groupManager.activeGroupIds()) {
+            if (chat == deviceGroupId || isOwnDeviceGroup(chat)) continue
+            val view = groupManager.getGroup(chat)?.view() ?: continue
+            if (!AccountDevicesV1.isRequired(view.extensions)) continue
+            val claims = leafClaims(chat)
+            val own = claims.firstOrNull { it.first == view.myLeafIndex }?.second
+            if (own != DeviceTagV1.Claim.Device(ownSlot)) continue
+            if (claims.any { (i, c) -> i != view.myLeafIndex && c is DeviceTagV1.Claim.Device && c.slot in siblings }) out.add(chat)
+        }
+        return out
+    }
+
+    /** Thrown when the device group cannot take a Commit of this device now: try again later. */
+    class DeviceGroupBusyException : IllegalStateException("The device group cannot take a Commit of this device now")
+
+    private suspend fun requireDeviceGroupTakesCommit() {
+        val m = manager ?: return
+        val nostrId = trust().trustedNostrGroupId ?: return
+        if (m.lifecycle(nostrId) != GroupLifecycleState.STABLE) throw DeviceGroupBusyException()
+    }
+
+    private suspend fun deviceGroupSettled(nostrId: HexKey): Boolean = manager?.let { it.lifecycle(nostrId) == GroupLifecycleState.STABLE } ?: true
+
+    /**
+     * `The removal Commit`, made again: each removal this device decided ([DeviceGroupTrust.removalDecisions],
+     * kept while it trusts the device group) whose slot the roster lists again, because branch
+     * selection dropped the removal or the user linked the slot again, is committed again with the
+     * decision's time. A slot the roster lists neither as a device nor as a rejected slot (a failed
+     * link's undo took the entry) gets its `removed` record alone, with no key, while the decision is
+     * under 30 days old, while this device keeps a key for the slot, and only until a roster state it
+     * applied held such a record. One Commit at a time, only while the device group is `Stable`.
+     * Publish, then [applyStaged]. Null when nothing is due.
+     */
+    suspend fun stageRemovalRedrive(now: Long): Staged? =
+        lock.withLock {
+            val t = trust()
+            if (t.unlinked || t.removalDecisions.isEmpty()) return@withLock null
+            val nostrId = t.trustedNostrGroupId ?: return@withLock null
+            if (!deviceGroupSettled(nostrId)) return@withLock null
+            val roster = roster() ?: return@withLock null
+            val kept = lifecycleLock.withLock { lifecycle() }.keptKeys
+            for (decision in t.removalDecisions) {
+                if (decision.slot == ownSlot) continue
+                val entry = roster.device(decision.slot)
+                if (entry != null) {
+                    Log.d(TAG) { "the roster lists ${decision.slot.take(8)} again: removing it again" }
+                    // `Key binding`: the leaf that signs with the entry's key goes, whatever its tag says.
+                    val leaf = deviceGroup()?.view()?.let { leafOfKey(it, entry.tagSignatureKey) } ?: leafClaims(nostrId).firstOrNull { it.second == DeviceTagV1.Claim.Device(decision.slot) }?.first
+                    return@withLock stageRosterUpdate(
+                        listOfNotNull(leaf),
+                        listOf(RosterOperationV1.RemoveDevice(decision.slot), RosterOperationV1.SetRejectedSlot(RejectedSlotV1(decision.slot, RejectionReasonV1.REMOVED, decision.time, entry.tagSignatureKey))),
+                    )
+                }
+                val heldBefore = t.removedSlots.any { it.slot == decision.slot } || kept.any { it.slot == decision.slot && it.heldAsRemoved }
+                if (roster.rejectedSlot(decision.slot) == null && now < decision.time + REMOVED_RECORD_SECS && !heldBefore && kept.any { it.slot == decision.slot }) {
+                    Log.d(TAG) { "a failed link took ${decision.slot.take(8)}'s entry: recording its removal alone" }
+                    return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetRejectedSlot(RejectedSlotV1(decision.slot, RejectionReasonV1.REMOVED, decision.time))))
+                }
+            }
+            return@withLock null
+        }
+
+    /**
+     * `Answers`, This wasn't me: each rejection this device keeps ([DeviceGroupTrust.ownRejections])
+     * is committed again whenever the roster has no entry for its slot, neither a device nor a
+     * rejected slot: when its Commit failed, when branch selection dropped it, and once this device
+     * joins a device group. One Commit for all of them, only while the device group is `Stable` and
+     * this device's link is made. Publish, then [applyStaged]. Null when nothing is due.
+     */
+    suspend fun stageRejectionRedrive(): Staged? =
+        lock.withLock {
+            val t = trust()
+            if (t.unlinked || t.ownRejections.isEmpty()) return@withLock null
+            val nostrId = t.trustedNostrGroupId ?: return@withLock null
+            if (!deviceGroupSettled(nostrId) || !ownLeafTagged()) return@withLock null
+            val roster = roster() ?: return@withLock null
+            val due = t.ownRejections.filter { it.slot != ownSlot && roster.device(it.slot) == null && roster.rejectedSlot(it.slot) == null }
+            if (due.isEmpty()) return@withLock null
+            Log.d(TAG) { "committing ${due.size} rejection(s) the roster lacks" }
+            return@withLock stageRosterUpdate(emptyList(), due.sortedBy { it.slot }.map { RosterOperationV1.SetRejectedSlot(RejectedSlotV1(it.slot, RejectionReasonV1.NOT_ME, it.time)) })
+        }
+
+    /** One removed device's slots to delete ([removedSlotDeletionsDue]), signed. */
+    class SlotDeletion(
+        val slot: HexKey,
+        val event: DeletionRequestEvent,
+    )
+
+    /**
+     * `The removed device's slot`: for each removal this device decided (a user's, or a `leaving`
+     * sibling's) whose slot the settled roster no longer lists as a device and does not hold as
+     * `not_me`, the deletion of the device's primary slot and every derived secondary slot, stamped
+     * [KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS] ahead of [now] since the removed device's clock may run
+     * ahead. Publish each, then [removedSlotDeleted] once a relay accepted it; until then it is due
+     * again. A removal made again deletes again. A removal for inactivity records no decision, so no
+     * slot of it is deleted.
+     */
+    suspend fun removedSlotDeletionsDue(now: Long): List<SlotDeletion> {
+        val t = trust()
+        if (t.unlinked || t.removalDecisions.isEmpty()) return emptyList()
+        val nostrId = t.trustedNostrGroupId ?: return emptyList()
+        if (!deviceGroupSettled(nostrId)) return emptyList()
+        val roster = roster() ?: return emptyList()
+        val withdrawn = lifecycleLock.withLock { lifecycle() }.withdrawnSlots.mapTo(HashSet()) { it.slot }
+        return t.removalDecisions
+            .filter { it.slot != ownSlot && roster.device(it.slot) == null && roster.rejectedSlot(it.slot)?.reason != RejectionReasonV1.NOT_ME && it.slot !in withdrawn }
+            .map { SlotDeletion(it.slot, signer.sign(slotDeletionTemplate(it.slot, now + KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS))) }
+    }
+
+    /** A relay accepted the deletion of [slot]'s slots ([removedSlotDeletionsDue]). */
+    suspend fun removedSlotDeleted(
+        slot: HexKey,
+        now: Long,
+    ) = lifecycleLock.withLock {
+        val l = lifecycle()
+        if (l.withdrawnSlots.none { it.slot == slot }) saveLifecycle(l.copy(withdrawnSlots = l.withdrawnSlots + DeviceGroupTrust.SlotTime(slot, now)))
+    }
+
+    /**
+     * [slot] and its derived secondary slots, `derive_suite_slot(slot, cs)` for every registered
+     * ciphersuite other than `0x0001`: one a device never published into costs nothing to delete.
+     */
+    fun removedDeviceSlots(slot: HexKey): List<HexKey> = (listOf(slot) + MlsCiphersuite.entries.filter { it.id != MlsCiphersuite.DEFAULT.id }.map { KeyPackageSlots.deriveSuiteSlotHex(slot, it.id) }).distinct()
+
+    private fun slotDeletionTemplate(
+        slot: HexKey,
+        createdAt: Long,
+    ) = eventTemplate<DeletionRequestEvent>(DeletionRequestEvent.KIND, "", createdAt) {
+        removedDeviceSlots(slot).forEach { add(arrayOf("a", "${KeyPackageEvent.KIND}:${signer.pubKey}:$it")) }
+        add(arrayOf("k", KeyPackageEvent.KIND.toString()))
+    }
+
+    /**
+     * `Devices the roster no longer lists`: keeps each slot and key [roster] lists in a device entry or
+     * a `removed` record, refreshing when it saw them ([force] on every roster change, else at most
+     * daily), drops what has not been listed for [KEPT_KEY_SECS], and keeps at most
+     * [MAX_KEPT_KEYS_PER_SLOT] per slot. A slot whose entry is `moved` keeps none: moved cleanup does
+     * not make it gone. A slot the roster lists as a device again owes its slot deletion again.
+     */
+    private suspend fun observeRoster(
+        roster: DeviceRosterV1,
+        now: Long,
+        force: Boolean = true,
+    ) {
+        try {
+            lifecycleLock.withLock {
+                val l = lifecycle()
+                val kept = l.keptKeys.toMutableList()
+
+                fun upsert(
+                    slot: HexKey,
+                    key: HexKey,
+                    held: Boolean,
+                ) {
+                    val i = kept.indexOfFirst { it.slot == slot && it.key == key }
+                    if (i < 0) {
+                        kept.add(DeviceGroupLifecycle.KeptKey(slot, key, now, held))
+                    } else {
+                        val k = kept[i]
+                        val touch = force || now - k.lastSeen >= KEPT_KEY_TOUCH_SECS
+                        if (touch || (held && !k.heldAsRemoved)) kept[i] = k.copy(lastSeen = if (touch) now else k.lastSeen, heldAsRemoved = k.heldAsRemoved || held)
+                    }
+                }
+                for (d in roster.devices) {
+                    if (d.slot == ownSlot) continue
+                    if (d.status == DeviceStatusV1.MOVED) {
+                        kept.removeAll { it.slot == d.slot }
+                        continue
+                    }
+                    d.tagSignatureKey?.let { upsert(d.slot, it, false) }
+                }
+                for (r in roster.rejectedSlots) {
+                    if (r.reason != RejectionReasonV1.REMOVED || r.slot == ownSlot) continue
+                    val key = r.tagSignatureKey
+                    if (key != null) {
+                        upsert(r.slot, key, true)
+                    } else {
+                        for (i in kept.indices) if (kept[i].slot == r.slot && !kept[i].heldAsRemoved) kept[i] = kept[i].copy(heldAsRemoved = true)
+                    }
+                }
+                val pruned =
+                    kept
+                        .filter { now < it.lastSeen + KEPT_KEY_SECS }
+                        .groupBy { it.slot }
+                        .flatMap { (_, keys) -> keys.sortedByDescending { it.lastSeen }.take(MAX_KEPT_KEYS_PER_SLOT) }
+                        .sortedWith(compareBy({ it.slot }, { it.key }))
+                val withdrawn = l.withdrawnSlots.filter { roster.device(it.slot) == null }
+                val next = DeviceGroupLifecycle(pruned, withdrawn)
+                if (next != l) saveLifecycle(next)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "could not update the kept device keys", e)
+        }
+    }
+
+    /** A cleanup pass still found leaves of [slots] in a chat: their keys are kept another [KEPT_KEY_SECS]. */
+    private suspend fun touchKeptKeys(
+        slots: Set<HexKey>,
+        now: Long,
+    ) {
+        try {
+            lifecycleLock.withLock {
+                val l = lifecycle()
+                val next = l.copy(keptKeys = l.keptKeys.map { if (it.slot in slots && now - it.lastSeen >= KEPT_KEY_TOUCH_SECS) it.copy(lastSeen = now) else it })
+                if (next != l) saveLifecycle(next)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "could not keep a gone device's keys", e)
+        }
+    }
+
+    /**
+     * The keys each gone slot is read by beyond its `removed` record: once the device group is
+     * [settled], every key this device keeps for a slot the roster lists no device in.
+     */
+    private suspend fun goneSlotKeys(
+        roster: DeviceRosterV1,
+        settled: Boolean,
+    ): Map<HexKey, List<HexKey>> {
+        observeRoster(roster, TimeUtils.now(), force = false)
+        if (!settled) return emptyMap()
+        return lifecycleLock
+            .withLock { lifecycle() }
+            .keptKeys
+            .filter { it.slot != ownSlot && roster.device(it.slot) == null }
+            .groupBy({ it.slot }, { it.key })
+    }
+
+    /**
+     * This account's leaves in [chat], other than this device's own, that belong to a gone slot
+     * (`Devices the roster no longer lists`): a tag that reads as a `removed` record's slot, or one
+     * that opens to a slot the roster lists no device in and verifies under a key of [keys]. By leaf.
+     */
+    private suspend fun goneLeaves(
+        chat: HexKey,
+        roster: DeviceRosterV1,
+        keys: Map<HexKey, List<HexKey>>,
+    ): Map<Int, HexKey> {
+        val view = groupManager.getGroup(chat)?.view() ?: return emptyMap()
+        val suite = tagSuite()
+        val leafTagKey = roster.leafTagKey.hexToByteArray()
+        val out = HashMap<Int, HexKey>()
+        for (i in 0 until view.leafCount) {
+            if (i == view.myLeafIndex) continue
+            val leaf = view.leafNode(i) ?: continue
+            if (view.memberIdentityHex(i) != signer.pubKey) continue
+            when (val claim = DeviceTagV1.read(leaf, roster, suite)) {
+                is DeviceTagV1.Claim.RemovedSlot -> {
+                    if (claim.slot != ownSlot) out[i] = claim.slot
+                }
+
+                is DeviceTagV1.Claim.Device -> {}
+
+                DeviceTagV1.Claim.Unclaimed -> {
+                    if (keys.isEmpty()) continue
+                    val entry = DeviceTagV1.entryOf(leaf) ?: continue
+                    val (slot, signature) = DeviceTagV1.open(entry, leafTagKey, leaf.signatureKey) ?: continue
+                    val slotHex = slot.toHexKey()
+                    if (slotHex == ownSlot || roster.device(slotHex) != null) continue
+                    if (keys[slotHex].orEmpty().any { DeviceTagV1.verifies(slot, signature, leaf.signatureKey, it.hexToByteArray(), suite) }) out[i] = slotHex
+                }
+            }
+        }
+        return out
+    }
+
     companion object {
         /**
          * `device-group.md` "Post-link chat inventory", marmot#527: a chat that already holds the new device
@@ -5237,6 +5657,15 @@ class MarmotDeviceGroupManager internal constructor(
 
         /** A `removed` record lasts this long after its `rejected_at`. */
         const val REMOVED_RECORD_SECS = 30 * 24 * 3600L
+
+        /** A kept tag key lasts this long after the last roster state that listed it (`Devices the roster no longer lists`). */
+        const val KEPT_KEY_SECS = 30 * 24 * 3600L
+
+        /** Kept tag keys per slot, the newest first; the spec's floor is four. */
+        const val MAX_KEPT_KEYS_PER_SLOT = 4
+
+        /** A key still listed is marked seen again at most this often between roster changes. */
+        const val KEPT_KEY_TOUCH_SECS = 24 * 3600L
 
         /** How far ahead a removed device's clock may run, for the removed-slot sign-in cutoff. */
         const val DIRECTORY_SKEW_SECS = 600L

@@ -30,6 +30,7 @@ import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
+import com.vitorpamplona.marmot.features.groupReInit.GroupReInitRules
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -113,11 +114,28 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         if (proposals.any { it.proposal is Proposal.ReInit } && DeviceRosterRules.rosterOf(group.extensions) != null) {
             throw IllegalStateException("authorization_failed: a device group never takes a ReInit")
         }
+        GroupReInitRules.validateOrdinaryCommit(group, proposals)
         ComponentReceiverRules.validateProposals(group, proposals)
         AccountDevicesV1.validateProposals(group, proposals)
         rejectAdminSelfRemoves(group, proposals)
         enforceAuthorizedProposalSet(group, proposals, committerLeafIndex)
         enforceNoAdminDepletion(group, proposals)
+    }
+
+    /**
+     * [authorizeCommit], plus the ReInit invariants that depend on the commit's shape
+     * (`protocol-core/reinit.md`, MDK's `reinit_commit_must_be_sole_without_path`): a ReInit is the
+     * sole inline proposal of a commit without an UpdatePath, from an active admin, valid against
+     * the group it leaves ([GroupReInitRules.authorizeCommit]).
+     */
+    override fun authorizeCommit(
+        group: GroupView,
+        proposals: List<PendingProposal>,
+        committerLeafIndex: Int,
+        hasUpdatePath: Boolean,
+    ) {
+        authorizeCommit(group, proposals, committerLeafIndex)
+        GroupReInitRules.authorizeCommit(group, proposals, committerLeafIndex, hasUpdatePath)
     }
 
     /**
