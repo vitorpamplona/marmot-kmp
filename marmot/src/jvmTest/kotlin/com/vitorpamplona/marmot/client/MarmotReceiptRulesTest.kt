@@ -109,6 +109,13 @@ class MarmotReceiptRulesTest {
             committerLeafIndex: Int,
         ) = Unit
 
+        override fun authorizeCommit(
+            group: GroupView,
+            proposals: List<PendingProposal>,
+            committerLeafIndex: Int,
+            hasUpdatePath: Boolean,
+        ) = Unit
+
         override fun validateResultingState(
             parentExtensions: List<Extension>,
             proposals: List<PendingProposal>,

@@ -61,6 +61,7 @@ import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceUnlinkedException
+import com.vitorpamplona.marmot.features.groupReInit.MarmotGroupReInit
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobLedger
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobRecord
@@ -313,6 +314,12 @@ class MarmotManager(
 
     /** Device groups, when [deviceGroupConfig] turns them on. Call its `start()` once at launch. */
     val deviceGroups: MarmotDeviceGroupManager? = deviceGroupConfig?.let { MarmotDeviceGroupManager(this, it) }
+
+    /**
+     * Group reinitialization (`features/group-reinit.md`): answering an admin's KeyPackage request,
+     * following a ReInit into its successor, and, as an admin, upgrading a group's ciphersuite.
+     */
+    val reInit: MarmotGroupReInit = MarmotGroupReInit(this)
 
     /**
      * Called for every kind:1210 row this client DERIVES, so a front end can
@@ -2128,6 +2135,51 @@ class MarmotManager(
         }
 
         return CommitPublication(event, staged.result, obligation.obligationId, confirmed)
+    }
+
+    /**
+     * Persists [row], this client's local derivation of a state change in [nostrGroupId], and
+     * surfaces it through [onSystemRowDerived], as [syncGroupSystemRows] does for a diffed one.
+     */
+    internal suspend fun recordSystemRow(
+        nostrGroupId: HexKey,
+        row: MarmotSystemEvent,
+        now: Long = TimeUtils.now(),
+    ) {
+        val json = row.toAppEvent(signer.pubKey, now).toJson().dropLast(1) + ",\"sig\":\"\"}"
+        persistDecryptedMessage(nostrGroupId, json)
+        Event.fromJsonOrNull(json)?.let { onSystemRowDerived?.invoke(nostrGroupId, it) }
+    }
+
+    /** [commitAndPublish] for the ReInit flow ([MarmotGroupReInit]), on the group's own relays. */
+    internal suspend fun publishReInitCommit(
+        nostrGroupId: HexKey,
+        stage: suspend () -> MlsGroupManager.StagedCommit,
+    ): CommitPublication = commitAndPublish(nostrGroupId, groupRelays(nostrGroupId), stage = stage)
+
+    /**
+     * Takes a successor group (`protocol-core/reinit.md`) into the manager, as a join or a founding
+     * would: persisted, tracked, subscribed, its system rows' baseline recorded. Its consent is the
+     * predecessor's: the successor carries [predecessor]'s invitation record (a pending invitation
+     * stays pending, an accepted one stays accepted) and, in a device group, its acceptance and the
+     * siblings that left it themselves.
+     */
+    internal suspend fun adoptSuccessorGroup(
+        nostrGroupId: HexKey,
+        group: MlsGroup,
+        predecessor: HexKey,
+    ) {
+        groupManager.adoptGroup(nostrGroupId, group)
+        publishGate.satisfyEmptyObligation(nostrGroupId)
+        publishGate.clearGate(nostrGroupId)
+        recordRetentionForCurrentEpoch(nostrGroupId)
+        inboundProcessor.trackGroup(nostrGroupId)
+        desync.seed(nostrGroupId, TimeUtils.now())
+        subscriptionManager.subscribeGroup(nostrGroupId)
+        syncGroupSystemRows(nostrGroupId)
+        val invitation = invitationBook.get(predecessor)
+        if (invitation != null) invitationBook.update(nostrGroupId) { invitation.copy(nostrGroupId = nostrGroupId) }
+        deviceGroups?.onChatReinitialized(predecessor, nostrGroupId, accepted = invitation == null || !invitation.isPending)
     }
 
     private fun isCurrentState(
@@ -4485,7 +4537,7 @@ class MarmotManager(
 
     /** The ids this client's leaves and KeyPackages advertise, `0x8011` included when [pqIdentity] is set. */
     val advertisedComponents: List<Int>
-        get() = CurrentProfileGroupFactory.withPqAdvertisement(supportedComponents, pqIdentity != null)
+        get() = CurrentProfileGroupFactory.withReInitAdvertisement(CurrentProfileGroupFactory.withPqAdvertisement(supportedComponents, pqIdentity != null), supportedCiphersuites)
 
     /** [group]'s ciphersuite, the one its leaves' `0x8011` proofs are bound under. */
     private fun suiteOf(group: MlsGroup): MlsCiphersuite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: throw IllegalStateException("The group uses an unknown ciphersuite ${group.cipherSuite.id}")
@@ -5021,7 +5073,7 @@ class MarmotManager(
         staleLeafLock.withLock {
             for (groupId in groupManager.activeGroupIds()) {
                 // A reinitialized group takes no Commit (RFC 9420 section 11.2): nothing to refresh there.
-                if (isReInitialized(groupId) || (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId))) {
+                if (isReInitialized(groupId) || (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId))) {
                     staleLeafDeadlines.remove(groupId)
                     pqKeyChangeDeadlines.remove(groupId)
                     continue
@@ -5040,7 +5092,7 @@ class MarmotManager(
         }
         val refreshed = mutableListOf<HexKey>()
         for (groupId in due) {
-            if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId)) continue
+            if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId)) continue
             try {
                 val proof = if (ownLeafPqStale(groupId)) ownLeafProofV3IfStale(groupId) else null
                 commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId, proof) }

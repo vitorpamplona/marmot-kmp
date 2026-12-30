@@ -2297,7 +2297,8 @@ class MarmotDeviceGroupManager internal constructor(
         return runCatching {
             val kp = KeyPackageBundleCodec.decode(bundle).keyPackage
             val advertised = AccountDevicesV1.advertised(kp.leafNode.extensions)
-            val expected = m.supportedComponents - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+            // What a KeyPackage minted now advertises: 0x8010 only while a ReInit target suite runs.
+            val expected = CurrentProfileGroupFactory.withReInitAdvertisement(m.supportedComponents, m.supportedCiphersuites) - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
             advertised.containsAll(expected) && (!m.keyPackageRotationManager.advertiseRatchetTreeReference || MarmotCapabilities.joinsFromTreeReference(kp))
         }.getOrDefault(true)
     }
@@ -2972,6 +2973,26 @@ class MarmotDeviceGroupManager internal constructor(
         if (founded && s.held("$mlsId/invite/$gen") == null) s = s.merge(SmallStateItem.Invite(mlsId, gen, accept = true, version = 1)).first
         syncStore.save(s)
         if (declined(mlsId)) applyDecline(nostrGroupId)
+    }
+
+    /**
+     * [successor] continues [predecessor] after a ReInit (`protocol-core/reinit.md`): it is admitted
+     * with the predecessor's acceptance ([accepted]: the account founded, accepted or was never asked
+     * about the predecessor), and the siblings that left the predecessor themselves count as gone from
+     * the successor too, so no automatic Add brings them back.
+     */
+    suspend fun onChatReinitialized(
+        predecessor: HexKey,
+        successor: HexKey,
+        accepted: Boolean,
+    ) = withOutboxNotifyLock {
+        onChatAdmittedLocked(successor, founded = accepted)
+        val oldMls = groupManager.getGroup(predecessor)?.groupId?.toHexKey() ?: return@withOutboxNotifyLock
+        val newMls = groupManager.getGroup(successor)?.groupId?.toHexKey() ?: return@withOutboxNotifyLock
+        val left = membership().selfRemoved.filter { it.chat == oldMls }
+        if (left.isNotEmpty()) {
+            saveMembership { mm -> mm.copy(selfRemoved = (mm.selfRemoved + left.map { DeviceGroupMembership.SelfRemoved(newMls, it.slot) }).distinct()) }
+        }
     }
 
     /**

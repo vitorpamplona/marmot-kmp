@@ -36,7 +36,6 @@ import com.vitorpamplona.marmot.client.ingest
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
-import com.vitorpamplona.marmot.groups.MarmotGroupReInitializedException
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
@@ -549,21 +548,19 @@ class DeviceGroupAccountPqSeedTest {
         }
 
     @Test
-    fun aChatThatTakesAReInitIsFrozen() =
+    fun aChatRefusesAReInitItsLeavesAreNotReadyFor() =
         runBlocking<Unit> {
             val (a, _) = linkedPair()
             val chat = "c9".repeat(32)
             a.manager.createCurrentProfileGroup(chat, relays, GroupProfileV1("chat", ""))
-            assertFalse(a.manager.isReInitialized(chat))
-            val staged =
+            // `protocol-core/reinit.md`: a ReInit must be an upgrade every leaf is ready for, pathless.
+            assertFailsWith<IllegalStateException> {
                 a.manager.groupManager.stageOwn(chat) { clone ->
                     clone.proposeReInit(Random.nextBytes(32), 1, MlsCipherSuite.DEFAULT, clone.view().extensions)
                     clone.commit()
                 }
-            a.manager.groupManager.installState(chat, staged.pendingState)
-            assertTrue(a.manager.isReInitialized(chat))
-            assertFailsWith<MarmotGroupReInitializedException> { a.manager.buildTextMessage(chat, "hello") }
-            assertTrue(a.manager.refreshStaleLeaves(now).none { it == chat })
+            }
+            assertFalse(a.manager.isReInitialized(chat))
         }
 
     @Test

@@ -201,6 +201,13 @@ class DeviceGroupLifecycleTest {
             assertTrue(b.manager.rotateConsumedKeyPackages(relays = emptyList()).isEmpty())
             assertTrue(b.manager.replaceStaleKeyPackages(relays = emptyList()).isEmpty())
             assertTrue(b.groups.peekOutbox().isEmpty())
+            // Nor does it upgrade a chat by ReInit or ask for offers.
+            assertTrue(
+                b.manager.reInit
+                    .advance(now)
+                    .isEmpty(),
+            )
+            assertFailsWith<MarmotDeviceUnlinkedException> { b.manager.reInit.requestUpgrade(chat, now = now) }
 
             // No Welcome, even one built from a KeyPackage it published before.
             val chat2 = "d2".repeat(32)

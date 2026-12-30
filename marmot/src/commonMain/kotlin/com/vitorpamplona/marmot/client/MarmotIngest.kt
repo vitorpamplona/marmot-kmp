@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRetirement
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.marmot.features.groupReInit.MarmotReInitKinds
 import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
@@ -225,6 +226,9 @@ private suspend fun MarmotManager.ingestGiftWrapUncached(wrap: GiftWrapEvent): M
 
 @OptIn(ExperimentalEncodingApi::class)
 private suspend fun MarmotManager.joinFromWelcome(welcome: WelcomeEvent): MarmotIngestResult {
+    // `features/group-reinit.md`: a kind 444 naming an unpublished ReInit offer by its `i` tag joins
+    // the successor of the group that offer was made in, never as an ordinary invitation.
+    reInit.tryJoin(welcome)?.let { return it }
     // A Welcome for the KeyPackage a confirmed link reserved joins only as that link's
     // (`device-group.md` "Joining"); any other is refused and leaves the KeyPackage for the real one.
     deviceGroups?.let { dg ->
@@ -258,6 +262,8 @@ suspend fun MarmotManager.ingestPqWelcome(rumor: Event): MarmotIngestResult {
 }
 
 private suspend fun MarmotManager.joinFromPqWelcome(rumor: Event): MarmotIngestResult {
+    // A kind 442 one of this device's ReInit offers' wrap keys opens (`delivery_kind = 2`).
+    reInit.tryJoinPq(rumor)?.let { return it }
     // As for kind 444: a Welcome for the KeyPackage a confirmed link reserved joins only as that link's.
     deviceGroups?.let { dg ->
         val opened = openPqWelcome(rumor)
@@ -341,6 +347,11 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
                 // never stored or surfaced as a message (`device-group.md` "Keeping it out of sight").
                 deviceGroups.onAppEvent(result.groupId, result.innerEventJson, result.senderLeafIndex, result.epoch)
                 MarmotIngestResult.Ignored("device-group traffic")
+            } else if (result.innerEvent?.kind?.let(MarmotReInitKinds::isReInitKind) == true) {
+                // `features/group-reinit.md`: kinds 462 and 463 drive the upgrade and are never
+                // stored or surfaced as messages.
+                result.innerEvent?.let { reInit.onAppEvent(result.groupId, it, result.senderLeafIndex) }
+                MarmotIngestResult.Ignored("reinit traffic")
             } else if (isRetiredStreamStart(result.innerEvent)) {
                 MarmotIngestResult.Ignored("retired agent text stream start")
             } else if (isDeviceGroupTraffic(result.innerEvent)) {
@@ -367,6 +378,8 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             recordRetentionForCurrentEpoch(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
             if (result.selfRemovedLeaves.isNotEmpty()) deviceGroups?.onSelfRemoved(result.groupId, result.selfRemovedLeaves)
+            // A ReInit Welcome that arrived before this commit froze the group can join now.
+            reInit.onCommitApplied(result.groupId, result.committer)
             MarmotIngestResult.Commit(result)
         }
 
