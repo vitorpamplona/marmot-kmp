@@ -434,7 +434,12 @@ class DeviceGroupChatsTest {
             val real = TimeUtils.now()
             a.ingest(b.groups.topUpSiblings(real - 1000))
             val chat = "a9".repeat(32)
-            a.groups.createChat(chat, relays, null, listOf(invite(a, c)), real - 1000) // its 461 is lost
+            val carrier =
+                a.groups
+                    .createChat(chat, relays, null, listOf(invite(a, c)), real - 1000)
+                    .deviceGroupEvents
+                    .single() // its 461 is lost
+            a.groups.onDeviceGroupEventPublished(carrier.signedEvent.id, accepted = true, at = real - 1000)
             assertTrue(a.groups.siblingWelcomeRepairs(real).isEmpty(), "not due before B has run")
             b.groups.heartbeatSent(0)
             a.ingest(listOf(assertNotNull(b.groups.heartbeatDue(real - 100))))
@@ -474,7 +479,9 @@ class DeviceGroupChatsTest {
             c.manager.ingest(retag.signedEvent)
             assertEquals(listOf<DeviceTagV1.Claim>(DeviceTagV1.Claim.Device(a.slot())), a.groups.claims(chat))
 
-            // B goes quiet: inactive after 30 days, removed after 90.
+            // B goes quiet: inactive after 30 days of caught-up passes, removed after 90.
+            val day = 24 * 3600L
+            for (d in 0 until 30) assertNull(a.groups.stageInactivity(now + d * day))
             assertNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.INACTIVE_AFTER_SECS - 1))
             val inactive = assertNotNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.INACTIVE_AFTER_SECS))
             b.manager.ingest(assertNotNull(a.groups.applyStaged(inactive).event).signedEvent)
@@ -485,6 +492,7 @@ class DeviceGroupChatsTest {
                     .device(b.slot())!!
                     .status,
             )
+            for (d in 31 until 90) assertNull(a.groups.stageInactivity(now + d * day))
             val out = assertNotNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.REMOVE_INACTIVE_AFTER_SECS))
             b.manager.ingest(assertNotNull(a.groups.applyStaged(out).event).signedEvent)
             assertNull(a.groups.roster()!!.device(b.slot()))
