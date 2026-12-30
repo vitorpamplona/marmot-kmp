@@ -43,7 +43,9 @@ import com.vitorpamplona.mls.framing.PrivateMessage
 import com.vitorpamplona.mls.framing.PublicMessage
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.DecryptedMessage
+import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.MlsGroupPolicy
 import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.group.OwnSenderRatchet
 import com.vitorpamplona.mls.group.RetainedEpochSecrets
@@ -480,9 +482,31 @@ class MlsGroupManager(
          * throws to refuse the join, which then leaves nothing behind.
          */
         admit: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null,
+        /**
+         * Told the Welcome's author account, the identity of the leaf that signed its GroupInfo
+         * (`protocol-core/joining.md`), once the join checks passed: a kind 442 Welcome's rumor is
+         * anonymous, so this is where an invitation learns who sent it.
+         */
+        onWelcomeAuthor: ((HexKey?) -> Unit)? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
-            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
+            var author: HexKey? = null
+            val policy =
+                if (onWelcomeAuthor == null) {
+                    MarmotGroupPolicy
+                } else {
+                    object : MlsGroupPolicy by MarmotGroupPolicy {
+                        override fun validateJoin(
+                            group: GroupView,
+                            groupInfoSigner: Int,
+                            groupInfoExtensions: List<Extension>,
+                        ) {
+                            MarmotGroupPolicy.validateJoin(group, groupInfoSigner, groupInfoExtensions)
+                            author = group.memberIdentityHex(groupInfoSigner)
+                        }
+                    }
+                }
+            val group = MlsGroup.processWelcome(welcomeBytes, bundle, policy, ratchetTree)
 
             val derivedId =
                 group.currentNostrGroupId()
@@ -507,6 +531,7 @@ class MlsGroupManager(
             admit?.invoke(group, derivedId)
 
             putGroup(derivedId, group)
+            onWelcomeAuthor?.invoke(author)
 
             // init_key is consumed — the bundle's initPrivateKey should not be
             // reused. Caller must discard the bundle and rotate KeyPackages.

@@ -2197,27 +2197,44 @@ class MarmotDeviceGroupManager internal constructor(
         now: Long,
     ): List<OutboundGroupEvent> {
         if (welcome == null || included.isEmpty()) return emptyList()
-        // The copy's original generation travels with the Add (version 2); a copy with none, which this
-        // client's user joined, is forwarded as confirmed (version 3, `device-group.md` "Choosing the version").
-        val generation =
+        // The copy's original generation travels with the Add (version 2). Its inviter, and for a copy
+        // with no generation whether its user confirmed it, are forwarded beside it (version 3,
+        // `device-group.md` "Sending forwarded fields", "Choosing the version").
+        val mlsId =
             groupManager
                 .getGroup(chat)
                 ?.groupId
                 ?.toHexKey()
-                ?.let { sync().generations[it] }
-        val confirmed = generation == null
-        val version = SiblingWelcome.choose(generation, null, confirmed)
+        val generation = mlsId?.let { sync().generations[it] }
+        val (inviter, copyConfirmed) = manager?.forwardedInvitation(chat) ?: (null to true)
+        val confirmed = generation == null && copyConfirmed
+        val version = SiblingWelcome.choose(generation, inviter, confirmed)
         val relays = chatRelays.distinct().take(SiblingWelcome.MAX_RELAYS)
+        // `account-sync.md` "Inherited identity": a confirmed copy with a generation but no decision
+        // takes the founder's implicit acceptance first; a held decision goes out in an update ahead of
+        // the Welcomes, so the sibling's copy installs settled instead of asking its user again.
+        val decision =
+            if (mlsId != null && generation != null) {
+                val key = "$mlsId/invite/$generation"
+                (sync().held(key) as? SmallStateItem.Invite) ?: if (copyConfirmed) {
+                    SmallStateItem.Invite(mlsId, generation, accept = true, version = 1).also { syncStore.save(sync().merge(it).first) }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        val decisionUpdates = decision?.let { sendItems(listOf(it), now) }.orEmpty()
         val repairs = ArrayList<PrivateKeyPackages.Repair>()
         val events =
             included.map { (slot, held) ->
-                val content = SiblingWelcome(version, ownSlot, slot, generation, null, confirmed, held.ref, welcome, relays).content()
+                val content = SiblingWelcome(version, ownSlot, slot, generation, inviter, confirmed, held.ref, welcome, relays).content()
                 repairs.add(PrivateKeyPackages.Repair(slot, chat, held.ref, held.notAfter, now, content))
                 deviceGroupEvent(SiblingWelcome.KIND, content, now)
             }
         val kps = keyPackages()
         keyPackageStore.save(kps.copy(repairs = kps.repairs.filter { now < it.notAfter } + repairs))
-        return events
+        return decisionUpdates + events
     }
 
     /**
@@ -2336,6 +2353,10 @@ class MarmotDeviceGroupManager internal constructor(
                 keyPackageStore.save(keyPackages().let { it.copy(issued = it.issued.filterNot { i -> i.ref == issued.ref }) })
                 // The sibling's original generation, never one derived from this later Add.
                 sw.invitationGeneration?.let { onChatAdmittedLocked(result.nostrGroupId, inheritedGeneration = it, founded = false) }
+                // `Receiving forwarded fields`: the Welcome is this account's own, so the inviter is the
+                // one the sibling forwarded, kept only when it is a valid key of another account.
+                val inviter = sw.inviter?.takeIf { it != signer.pubKey && AccountIdentityProofV3.isValidAccountKey(it.hexToByteArray()) }
+                m.noteInvitation(result.nostrGroupId, inviter, welcomeId = null, forwardedConfirmed = sw.confirmed && sw.invitationGeneration == null)
             }
 
             else -> {
@@ -2389,6 +2410,42 @@ class MarmotDeviceGroupManager internal constructor(
         if (founded && s.held("$mlsId/invite/$gen") == null) s = s.merge(SmallStateItem.Invite(mlsId, gen, accept = true, version = 1)).first
         syncStore.save(s)
         if (declined(mlsId)) applyDecline(nostrGroupId)
+    }
+
+    /**
+     * The account's held decision for the invitation generation of this device's copy of
+     * [nostrGroupId]: true accepted, false declined, null when the copy has no generation or no
+     * decision is held for it.
+     */
+    suspend fun invitationDecision(nostrGroupId: HexKey): Boolean? {
+        val mlsId = groupManager.getGroup(nostrGroupId)?.groupId?.toHexKey() ?: return null
+        val s = sync()
+        val gen = s.generations[mlsId] ?: return null
+        return (s.held("$mlsId/invite/$gen") as? SmallStateItem.Invite)?.accept
+    }
+
+    /**
+     * The user accepted the invitation of this device's copy of [nostrGroupId]: record the account's
+     * acceptance for its generation as a local change (one version above the held one, `Values`).
+     * Returns the updates to publish in the device group. A copy with no generation, one whose
+     * generation already holds an acceptance, or one at the maximum version records nothing.
+     * [MarmotManager.acceptInvitation] calls this.
+     */
+    suspend fun recordAccept(
+        nostrGroupId: HexKey,
+        now: Long,
+    ): List<OutboundGroupEvent> {
+        val group = groupManager.getGroup(nostrGroupId) ?: return emptyList()
+        val mlsId = group.groupId.toHexKey()
+        val s = sync()
+        val gen = s.generations[mlsId] ?: return emptyList()
+        val held = s.held("$mlsId/invite/$gen") as? SmallStateItem.Invite
+        if (held?.accept == true) return emptyList()
+        val version = (held?.version ?: 0) + 1
+        if (version > SmallStateItem.MAX_NUMBER) return emptyList()
+        val item = SmallStateItem.Invite(mlsId, gen, accept = true, version = version)
+        syncStore.save(s.merge(item).first)
+        return sendItems(listOf(item), now)
     }
 
     /**
@@ -2763,12 +2820,18 @@ class MarmotDeviceGroupManager internal constructor(
         val items = SmallStateMessages.parse(event.content) ?: return
         var s = sync()
         val declines = ArrayList<SmallStateItem.Invite>()
+        val accepts = ArrayList<SmallStateItem.Invite>()
         for (item in items) {
             val (next, won) = s.merge(item)
             s = next
-            if (won && item is SmallStateItem.Invite && !item.accept) declines.add(item)
+            if (won && item is SmallStateItem.Invite) (if (item.accept) accepts else declines).add(item)
         }
         syncStore.save(s)
+        // `Applying`: a winning acceptance resolves the pending presentation of exactly that generation's copy.
+        for (a in accepts) {
+            if (s.generations[a.chat] != a.generation) continue
+            nostrIdOf(a.chat)?.let { manager?.onInvitationAcceptedElsewhere(it) }
+        }
         // `Applying`: a winning decline requests Leave for the local copy of exactly that generation.
         for (d in declines) {
             if (s.generations[d.chat] != d.generation) continue
@@ -2777,11 +2840,19 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     private suspend fun reconcilePendingDeclines() {
-        if (manager == null) return
+        val m = manager ?: return
         val s = sync()
         for ((mlsId, gen) in s.generations) {
-            if ((s.held("$mlsId/invite/$gen") as? SmallStateItem.Invite)?.accept == false) {
-                nostrIdOf(mlsId)?.let { applyDecline(it) }
+            when ((s.held("$mlsId/invite/$gen") as? SmallStateItem.Invite)?.accept) {
+                false -> {
+                    nostrIdOf(mlsId)?.let { applyDecline(it) }
+                }
+
+                true -> {
+                    nostrIdOf(mlsId)?.let { m.onInvitationAcceptedElsewhere(it) }
+                }
+
+                null -> {}
             }
         }
     }
