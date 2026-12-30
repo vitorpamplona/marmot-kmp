@@ -44,7 +44,9 @@ import com.vitorpamplona.mls.framing.PrivateMessage
 import com.vitorpamplona.mls.framing.PublicMessage
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.DecryptedMessage
+import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.MlsGroupPolicy
 import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.group.OwnSenderRatchet
 import com.vitorpamplona.mls.group.RetainedEpochSecrets
@@ -481,9 +483,31 @@ class MlsGroupManager(
          * throws to refuse the join, which then leaves nothing behind.
          */
         admit: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null,
+        /**
+         * Told the Welcome's author account, the identity of the leaf that signed its GroupInfo
+         * (`protocol-core/joining.md`), once the join checks passed: a kind 442 Welcome's rumor is
+         * anonymous, so this is where an invitation learns who sent it.
+         */
+        onWelcomeAuthor: ((HexKey?) -> Unit)? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
-            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
+            var author: HexKey? = null
+            val policy =
+                if (onWelcomeAuthor == null) {
+                    MarmotGroupPolicy
+                } else {
+                    object : MlsGroupPolicy by MarmotGroupPolicy {
+                        override fun validateJoin(
+                            group: GroupView,
+                            groupInfoSigner: Int,
+                            groupInfoExtensions: List<Extension>,
+                        ) {
+                            MarmotGroupPolicy.validateJoin(group, groupInfoSigner, groupInfoExtensions)
+                            author = group.memberIdentityHex(groupInfoSigner)
+                        }
+                    }
+                }
+            val group = MlsGroup.processWelcome(welcomeBytes, bundle, policy, ratchetTree)
 
             val derivedId =
                 group.currentNostrGroupId()
@@ -508,6 +532,7 @@ class MlsGroupManager(
             admit?.invoke(group, derivedId)
 
             putGroup(derivedId, group)
+            onWelcomeAuthor?.invoke(author)
 
             // init_key is consumed — the bundle's initPrivateKey should not be
             // reused. Caller must discard the bundle and rotate KeyPackages.
@@ -1899,6 +1924,24 @@ fun selfRemoveSenders(state: MlsGroupState): Set<HexKey> {
             if (leaf !in 0 until tree.leafCount) return@mapNotNull null
             (tree.getLeaf(leaf)?.credential as? Credential.Basic)?.identity?.toHexKey()
         }.toSet()
+}
+
+/**
+ * The leaves whose own `SelfRemove` is in [state]'s proposal pool, as the tree holds them: the
+ * device a Commit sweeping that pool removes because it left (`device-group.md`, "Private sibling Add
+ * admission"). Empty when the tree does not read.
+ */
+fun selfRemoveLeaves(state: MlsGroupState): List<LeafNode> {
+    val leaves = state.pendingProposals.filter { it.proposal is Proposal.SelfRemove }.map { it.senderLeafIndex }
+    if (leaves.isEmpty()) return emptyList()
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree for pooled SelfRemove leaves", e)
+            return emptyList()
+        }
+    return leaves.mapNotNull { leaf -> if (leaf in 0 until tree.leafCount) tree.getLeaf(leaf) else null }
 }
 
 /**

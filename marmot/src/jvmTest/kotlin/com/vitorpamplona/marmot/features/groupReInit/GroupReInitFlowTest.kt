@@ -127,6 +127,9 @@ class GroupReInitFlowTest {
             val carol = Member()
             classicalGroup(alice, bob, carol)
             assertNull(alice.manager.reInit.upgradeBlocker(g))
+            // Bob leaves Alice's invitation pending; Carol accepts it.
+            assertTrue(assertNotNull(bob.manager.invitation(g)).isPending)
+            carol.manager.acceptInvitation(g)
 
             // Phase 0: the request, and an offer from every other leaf.
             var mark = bus.size
@@ -200,6 +203,11 @@ class GroupReInitFlowTest {
                 assertEquals(g, m.manager.reInit.predecessorOf(successor))
                 assertEquals(mapOf(g to successor), m.manager.reInit.lineageState.value)
             }
+            // The successor carries each copy's invitation state: still pending for Bob, accepted for
+            // Carol, and none for Alice, who founded the chat.
+            assertTrue(assertNotNull(bob.manager.invitation(successor)).isPending)
+            assertFalse(assertNotNull(carol.manager.invitation(successor)).isPending)
+            assertNull(alice.manager.invitation(successor))
             assertEquals(
                 "chat",
                 bob.manager

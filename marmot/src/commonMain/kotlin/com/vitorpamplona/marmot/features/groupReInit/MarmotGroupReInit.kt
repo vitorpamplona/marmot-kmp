@@ -332,7 +332,7 @@ class MarmotGroupReInit internal constructor(
                     ),
             )
         val newNostrId = successor.group.currentNostrGroupId() ?: throw IllegalStateException("The successor carries no routing")
-        m.adoptSuccessorGroup(newNostrId, successor.group)
+        m.adoptSuccessorGroup(newNostrId, successor.group, predecessor = nostrGroupId)
         val welcomeBytes = successor.commit.welcomeBytes ?: throw IllegalStateException("The successor's creation produced no Welcome")
         val relays = m.groupRelays(newNostrId)
         val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
@@ -641,7 +641,7 @@ class MarmotGroupReInit internal constructor(
         val joined = staged.join()
         val newNostrId = joined.currentNostrGroupId() ?: return MarmotIngestResult.Failure("the successor carries no routing")
         if (m.groupManager.isMember(newNostrId)) return MarmotIngestResult.AlreadyInGroup(newNostrId)
-        m.adoptSuccessorGroup(newNostrId, joined)
+        m.adoptSuccessorGroup(newNostrId, joined, predecessor = offer.oldNostrGroupId)
         mutex.withLock {
             val s = state()
             s.offers.filter { it.oldNostrGroupId == offer.oldNostrGroupId }.forEach { it.wrapPrivateKey.fill(0) }
