@@ -341,6 +341,7 @@ class MarmotManager(
         try {
             peerPqKeyPins?.restore()
             groupManager.restoreAll()
+            invitationBook.restore()
             val activeIds = groupManager.activeGroupIds()
             // Register restored groups with a seeded `since` BEFORE
             // syncWithGroupManager fills in default (since = null) entries,
@@ -1621,6 +1622,11 @@ class MarmotManager(
             }
 
         lastFoundingWelcome = staged.result.welcomeBytes
+        // The siblings' Welcomes name the same blob (`SiblingWelcomeV4`), released with the invitees'.
+        lastFoundingTree =
+            foundingTree?.let { tree ->
+                tree.releasedNow().also { ratchetTreeBlobLedger?.released(tree.blobSha256, it.availableUntil.toLong()) }
+            }
         // The founding admission's generation is the post-founding (epoch 1) context.
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return Pair(null, welcomeDeliveries)
@@ -1628,6 +1634,9 @@ class MarmotManager(
 
     /** The Welcome bytes of the last founding Add, for the sibling Welcomes [addWithSiblings] sends. */
     private var lastFoundingWelcome: ByteArray? = null
+
+    /** The tree reference of the last founding Add, when it sent its tree by reference. */
+    private var lastFoundingTree: RatchetTreeReference? = null
 
     /** What [addWithSiblings] did. */
     class SiblingAddResult(
@@ -1641,7 +1650,17 @@ class MarmotManager(
          * commit was not confirmed.
          */
         val siblingWelcome: ByteArray?,
-    )
+        /**
+         * Where the Commit's ratchet tree is, when it went by reference
+         * (`features/ratchet-tree-reference.md`): its sibling Welcomes are then `SiblingWelcomeV4`,
+         * each carrying only its own KeyPackage's secrets. Null for an inline tree.
+         */
+        val siblingTreeReference: RatchetTreeReference? = null,
+    ) {
+        /** The shape before [siblingTreeReference], kept so code compiled against it still links. */
+        @Deprecated("Use the constructor with siblingTreeReference. Removed in 4.0.0.", level = DeprecationLevel.HIDDEN)
+        constructor(event: OutboundGroupEvent?, welcomes: List<WelcomeDelivery>, siblingWelcome: ByteArray?) : this(event, welcomes, siblingWelcome, null)
+    }
 
     /**
      * [addMemberInvites] that also adds this account's own linked devices with the private
@@ -1668,8 +1687,9 @@ class MarmotManager(
         if (isFoundingAdd(nostrGroupId)) {
             val decoded = invites.map { KeyPackageUtils.decodeKeyPackage(it.keyPackageBytes) }
             lastFoundingWelcome = null
+            lastFoundingTree = null
             val (_, welcomes) = commitFoundingAdd(nostrGroupId, invites, relays, (decoded + siblings).map { it.toTlsBytes() }, decoded + siblings)
-            return SiblingAddResult(null, welcomes, lastFoundingWelcome)
+            return SiblingAddResult(null, welcomes, lastFoundingWelcome, lastFoundingTree)
         }
         require(invites.isEmpty()) { "addWithSiblings: add other accounts and siblings in separate commits" }
         val publication =
@@ -1756,8 +1776,19 @@ class MarmotManager(
     suspend fun joinSiblingWelcome(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+    ): WelcomeResult = joinSiblingWelcome(welcomeBytes, bundle, null)
+
+    /**
+     * [joinSiblingWelcome] for a `SiblingWelcomeV4`, whose ratchet tree is fetched from [ratchetTree]
+     * and opened under the joined epoch's `tree_key` (`features/ratchet-tree-reference.md`). An
+     * unavailable or invalid tree leaves the KeyPackage as it was.
+     */
+    suspend fun joinSiblingWelcome(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        ratchetTree: RatchetTreeReference?,
     ): WelcomeResult {
-        val result = inboundProcessor.joinWithBundle(welcomeBytes, bundle)
+        val result = inboundProcessor.joinWithBundle(welcomeBytes, bundle, ratchetTree)
         if (result is WelcomeResult.Joined) {
             desync.seed(result.nostrGroupId, TimeUtils.now())
             publishGate.clearGate(result.nostrGroupId)
@@ -2317,6 +2348,11 @@ class MarmotManager(
             Log.w("MarmotManager", "resetAllState(): groupManager.clearAllState failed", e)
         }
         try {
+            invitationBook.clear()
+        } catch (e: Exception) {
+            Log.w("MarmotManager", "resetAllState(): clearing the invitations failed", e)
+        }
+        try {
             keyPackageRotationManager.clearAllState()
         } catch (e: Exception) {
             Log.w("MarmotManager", "resetAllState(): keyPackageRotationManager.clearAllState failed", e)
@@ -2422,6 +2458,7 @@ class MarmotManager(
     /** Drop everything this manager holds for a group besides its MLS state. */
     private suspend fun forgetGroup(nostrGroupId: HexKey) {
         subscriptionManager.unsubscribeGroup(nostrGroupId)
+        invitationBook.update(nostrGroupId) { null }
         forgetMediaKeys(nostrGroupId)
         moderationMutex.withLock {
             epochAdmins.remove(nostrGroupId)
@@ -4608,6 +4645,132 @@ class MarmotManager(
         val suite = suiteOf(groupManager.getGroup(nostrGroupId) ?: return false)
         val carried = AccountIdentityProofs.verifiedPqPubKey(leaf, suite) ?: return false
         return !carried.contentEquals(key)
+    }
+
+    // ---- Invitations (`account-sync.md` "Invitation decisions") ------------------------------------
+
+    /**
+     * Where the invitation records ([invitations]) outlive a restart. They name who invited the
+     * account to which chats: the app encrypts the blob at rest. Null keeps them in memory.
+     */
+    @Volatile
+    var invitationStore: MarmotInvitationStore? = null
+
+    /**
+     * Local policy that keeps an invitation from [inviter] waiting for the user even when the
+     * account accepted it on another device (a block of that inviter, say: `device-group.md`
+     * "Receiving forwarded fields"). It never filters what is replicated.
+     */
+    @Volatile
+    var invitationHeldPending: ((inviter: HexKey) -> Boolean)? = null
+
+    private val invitationBook = MarmotInvitationBook { invitationStore }
+
+    /**
+     * The chats this device joined through another account's invitation, by Nostr group id:
+     * pending ones wait for the user's answer, accepted ones keep their inviter so a sibling Add
+     * can forward it. A chat with no entry is confirmed. Filled from [invitationStore] by
+     * [restoreInvitations] or the first call that needs it.
+     */
+    val invitations: StateFlow<Map<HexKey, MarmotInvitation>> get() = invitationBook.invitations
+
+    /** Loads the invitation records saved before a restart. Idempotent. */
+    suspend fun restoreInvitations() = invitationBook.restore()
+
+    /** The invitation record of [nostrGroupId], null when the chat is confirmed (or unknown). */
+    suspend fun invitation(nostrGroupId: HexKey): MarmotInvitation? = invitationBook.get(nostrGroupId)
+
+    /** The invitations waiting for the user, newest first. */
+    suspend fun pendingInvitations(): List<MarmotInvitation> {
+        invitationBook.restore()
+        return invitations.value.values
+            .filter { it.isPending }
+            .sortedByDescending { it.receivedAt }
+    }
+
+    /**
+     * The user accepts the pending invitation to [nostrGroupId]: the chat stops asking, and when the
+     * copy has an invitation generation the account's acceptance is recorded for it (one version
+     * above the held one) so this account's other devices settle their copies too. Returns the
+     * device-group updates to publish (none without a trusted device group: the decision waits for
+     * the next broadcast). Nothing happens for a chat that is not pending.
+     *
+     * Declining is leaving the chat: [com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager.recordLeave]
+     * records the decline that takes the siblings out too, then [leave].
+     */
+    suspend fun acceptInvitation(
+        nostrGroupId: HexKey,
+        now: Long = TimeUtils.now(),
+    ): List<OutboundGroupEvent> {
+        val inv = invitationBook.get(nostrGroupId) ?: return emptyList()
+        if (!inv.isPending) return emptyList()
+        check(groupManager.isMember(nostrGroupId)) { "Not a member of group $nostrGroupId" }
+        // Durable before anything is published (`Applying`: record the decision before side effects).
+        val updates = deviceGroups?.recordAccept(nostrGroupId, now).orEmpty()
+        invitationBook.update(nostrGroupId) { it?.copy(state = MarmotInvitation.State.ACCEPTED, acceptedOnOtherDevice = false) }
+        return updates
+    }
+
+    /** The user saw that [nostrGroupId] was accepted on another device: the notice goes. */
+    suspend fun acknowledgeInvitation(nostrGroupId: HexKey) {
+        invitationBook.update(nostrGroupId) { inv -> if (inv != null && inv.acceptedOnOtherDevice) inv.copy(acceptedOnOtherDevice = false) else inv }
+    }
+
+    /**
+     * Records the invitation of a chat this device just joined (`account-sync.md` "Applying",
+     * `device-group.md` "Receiving forwarded fields"): a copy whose generation already holds the
+     * account's acceptance, or that a sibling forwarded as confirmed ([forwardedConfirmed], only
+     * for a copy with no generation), is accepted unless local policy holds it; any other is pending.
+     * A copy a held decline took out again is not a member any more and gets no record.
+     */
+    internal suspend fun noteInvitation(
+        nostrGroupId: HexKey,
+        inviter: HexKey?,
+        welcomeId: HexKey?,
+        forwardedConfirmed: Boolean,
+        now: Long = TimeUtils.now(),
+    ) {
+        if (deviceGroups?.isTrustedDeviceGroup(nostrGroupId) == true) return
+        if (!groupManager.isMember(nostrGroupId)) return
+        val held = deviceGroups?.invitationDecision(nostrGroupId)
+        val policyHolds = inviter != null && invitationHeldPending?.invoke(inviter) == true
+        val accepted = !policyHolds && (held == true || (held == null && forwardedConfirmed))
+        val record =
+            MarmotInvitation(
+                nostrGroupId = nostrGroupId,
+                inviter = inviter,
+                welcomeId = welcomeId,
+                receivedAt = now,
+                state = if (accepted) MarmotInvitation.State.ACCEPTED else MarmotInvitation.State.PENDING,
+                // A chat the account founded on another device (no inviter) is no invitation to tell about.
+                acceptedOnOtherDevice = accepted && inviter != null,
+            )
+        invitationBook.update(nostrGroupId) { record }
+    }
+
+    /**
+     * The account's acceptance for [nostrGroupId]'s generation won here, sent by another of its
+     * devices: a pending copy is accepted unless local policy holds it (`Applying`: acceptance
+     * resolves only the pending presentation).
+     */
+    internal suspend fun onInvitationAcceptedElsewhere(nostrGroupId: HexKey) {
+        val policy = invitationHeldPending
+        invitationBook.update(nostrGroupId) { inv ->
+            if (inv == null || !inv.isPending || (inv.inviter != null && policy?.invoke(inv.inviter) == true)) {
+                inv
+            } else {
+                inv.copy(state = MarmotInvitation.State.ACCEPTED, acceptedOnOtherDevice = inv.inviter != null)
+            }
+        }
+    }
+
+    /**
+     * What a sibling Add of [nostrGroupId] forwards about this copy (`device-group.md` "Sending
+     * forwarded fields"): its inviter, and whether the copy is confirmed (no record, or accepted).
+     */
+    internal suspend fun forwardedInvitation(nostrGroupId: HexKey): Pair<HexKey?, Boolean> {
+        val inv = invitationBook.get(nostrGroupId)
+        return inv?.inviter to (inv == null || !inv.isPending)
     }
 
     // Held Welcomes: joined once the user confirms the new keys their trees show.
