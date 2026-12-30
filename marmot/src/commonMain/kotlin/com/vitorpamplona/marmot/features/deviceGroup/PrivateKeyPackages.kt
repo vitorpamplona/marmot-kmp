@@ -213,7 +213,27 @@ class MarmotDeviceGroupConfig(
      * so they survive crashes before the host persists or publishes them. Encrypt at rest.
      */
     val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+    /**
+     * What this device keeps about adding siblings to chats and being added ([DeviceGroupMembership]):
+     * confirmed link refs, sent inventories, request times, sibling SelfRemoves, held sibling Welcomes.
+     * Encrypt at rest.
+     */
+    val membershipStore: DeviceGroupMembershipStore = InMemoryDeviceGroupMembershipStore(),
 ) {
+    /** The shape before [membershipStore], kept so code compiled against it still links. */
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+        outboxStore: DeviceGroupOutboxStore,
+    ) : this(trustStore, privateKeyPackageStore, relays, accountSyncStore, relayProvider, client, platform, workStore, outboxStore, InMemoryDeviceGroupMembershipStore())
+
     private var _onOutboxUpdated: (() -> Unit)? = null
 
     /**
@@ -244,6 +264,7 @@ class MarmotDeviceGroupConfig(
             platform = platform,
             workStore = workStore,
             outboxStore = outboxStore,
+            membershipStore = membershipStore,
         ).also { it._onOutboxUpdated = onOutboxUpdated }
 
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)

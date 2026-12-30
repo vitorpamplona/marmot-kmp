@@ -1621,6 +1621,11 @@ class MarmotManager(
             }
 
         lastFoundingWelcome = staged.result.welcomeBytes
+        // The siblings' Welcomes name the same blob (`SiblingWelcomeV4`), released with the invitees'.
+        lastFoundingTree =
+            foundingTree?.let { tree ->
+                tree.releasedNow().also { ratchetTreeBlobLedger?.released(tree.blobSha256, it.availableUntil.toLong()) }
+            }
         // The founding admission's generation is the post-founding (epoch 1) context.
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return Pair(null, welcomeDeliveries)
@@ -1628,6 +1633,9 @@ class MarmotManager(
 
     /** The Welcome bytes of the last founding Add, for the sibling Welcomes [addWithSiblings] sends. */
     private var lastFoundingWelcome: ByteArray? = null
+
+    /** The tree reference of the last founding Add, when it sent its tree by reference. */
+    private var lastFoundingTree: RatchetTreeReference? = null
 
     /** What [addWithSiblings] did. */
     class SiblingAddResult(
@@ -1641,7 +1649,17 @@ class MarmotManager(
          * commit was not confirmed.
          */
         val siblingWelcome: ByteArray?,
-    )
+        /**
+         * Where the Commit's ratchet tree is, when it went by reference
+         * (`features/ratchet-tree-reference.md`): its sibling Welcomes are then `SiblingWelcomeV4`,
+         * each carrying only its own KeyPackage's secrets. Null for an inline tree.
+         */
+        val siblingTreeReference: RatchetTreeReference? = null,
+    ) {
+        /** The shape before [siblingTreeReference], kept so code compiled against it still links. */
+        @Deprecated("Use the constructor with siblingTreeReference. Removed in 4.0.0.", level = DeprecationLevel.HIDDEN)
+        constructor(event: OutboundGroupEvent?, welcomes: List<WelcomeDelivery>, siblingWelcome: ByteArray?) : this(event, welcomes, siblingWelcome, null)
+    }
 
     /**
      * [addMemberInvites] that also adds this account's own linked devices with the private
@@ -1668,8 +1686,9 @@ class MarmotManager(
         if (isFoundingAdd(nostrGroupId)) {
             val decoded = invites.map { KeyPackageUtils.decodeKeyPackage(it.keyPackageBytes) }
             lastFoundingWelcome = null
+            lastFoundingTree = null
             val (_, welcomes) = commitFoundingAdd(nostrGroupId, invites, relays, (decoded + siblings).map { it.toTlsBytes() }, decoded + siblings)
-            return SiblingAddResult(null, welcomes, lastFoundingWelcome)
+            return SiblingAddResult(null, welcomes, lastFoundingWelcome, lastFoundingTree)
         }
         require(invites.isEmpty()) { "addWithSiblings: add other accounts and siblings in separate commits" }
         val publication =
@@ -1756,8 +1775,19 @@ class MarmotManager(
     suspend fun joinSiblingWelcome(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+    ): WelcomeResult = joinSiblingWelcome(welcomeBytes, bundle, null)
+
+    /**
+     * [joinSiblingWelcome] for a `SiblingWelcomeV4`, whose ratchet tree is fetched from [ratchetTree]
+     * and opened under the joined epoch's `tree_key` (`features/ratchet-tree-reference.md`). An
+     * unavailable or invalid tree leaves the KeyPackage as it was.
+     */
+    suspend fun joinSiblingWelcome(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        ratchetTree: RatchetTreeReference?,
     ): WelcomeResult {
-        val result = inboundProcessor.joinWithBundle(welcomeBytes, bundle)
+        val result = inboundProcessor.joinWithBundle(welcomeBytes, bundle, ratchetTree)
         if (result is WelcomeResult.Joined) {
             desync.seed(result.nostrGroupId, TimeUtils.now())
             publishGate.clearGate(result.nostrGroupId)

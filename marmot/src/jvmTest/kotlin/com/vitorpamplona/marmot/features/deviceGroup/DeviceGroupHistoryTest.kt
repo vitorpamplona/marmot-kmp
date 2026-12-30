@@ -1249,8 +1249,10 @@ class DeviceGroupHistoryTest {
             }
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
-            val adds = a.groups.addNewDeviceToChats(b.slot(), now)
-            val deliveries = a.groups.historyDeliveries(now)
+            // One Add a pass, paced at most LINK_CHAT_ADD_PACE_MAX_SECS apart.
+            val adds = (0 until 3).flatMap { a.groups.addNewDeviceToChats(b.slot(), now + it * MarmotDeviceGroupManager.LINK_CHAT_ADD_PACE_MAX_SECS) }
+            assertEquals(3, adds.size)
+            val deliveries = a.groups.historyDeliveries(now + 30)
             assertEquals(3, deliveries.size)
 
             val savesBefore = work.fullSaves

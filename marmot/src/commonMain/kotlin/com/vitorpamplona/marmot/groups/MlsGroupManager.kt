@@ -1888,6 +1888,24 @@ fun selfRemoveSenders(state: MlsGroupState): Set<HexKey> {
 }
 
 /**
+ * The leaves whose own `SelfRemove` is in [state]'s proposal pool, as the tree holds them: the
+ * device a Commit sweeping that pool removes because it left (`device-group.md`, "Private sibling Add
+ * admission"). Empty when the tree does not read.
+ */
+fun selfRemoveLeaves(state: MlsGroupState): List<LeafNode> {
+    val leaves = state.pendingProposals.filter { it.proposal is Proposal.SelfRemove }.map { it.senderLeafIndex }
+    if (leaves.isEmpty()) return emptyList()
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree for pooled SelfRemove leaves", e)
+            return emptyList()
+        }
+    return leaves.mapNotNull { leaf -> if (leaf in 0 until tree.leafCount) tree.getLeaf(leaf) else null }
+}
+
+/**
  * A message [MlsGroupManager.decryptAndAttribute] opened, and the BasicCredential identity (hex) its
  * sender leaf held in the epoch it was sent in; null when that leaf has no Basic credential.
  */

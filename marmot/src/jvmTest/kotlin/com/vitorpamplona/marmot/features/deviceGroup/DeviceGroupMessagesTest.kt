@@ -28,6 +28,9 @@ import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.client.openWelcomeRumor
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeLocator
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -153,6 +156,52 @@ class DeviceGroupMessagesTest {
             assertNull(SiblingWelcome.parse(Base64.encode(v3.copyOf().also { it[0] = 4 })))
             // A KeyPackage where the Welcome goes does not decode.
             assertNull(SiblingWelcome.parse(SiblingWelcome(1, a, b, keyPackageRef = "ee", welcome = keyPackageMessage(Device()), relays = relays).content()))
+        }
+
+    @Test
+    fun aVersion4SiblingWelcomeIsMdksBytes() =
+        runBlocking<Unit> {
+            val welcome = welcomeMessage()
+            val hash = "5e".repeat(32)
+            val tree = RatchetTreeReference(listOf(RatchetTreeLocator.blossom("https://blossom.one", hash)), hash, 4096, 1_800_604_800uL)
+            val relays = listOf("wss://relay.one")
+            // MDK `SiblingWelcome::encode` with a ratchet tree: version 4, from, to, the two optional
+            // fields and confirmed as version 3, the ref, the Welcome, the relays, then
+            // `RatchetTreeReferenceV1` (version 1, hash, uint32 size, uint64 available_until, locators).
+            val sw = SiblingWelcome(4, a, b, null, null, false, "ee".repeat(32), welcome, relays, tree)
+            val locator = "https://blossom.one/$hash".encodeToByteArray()
+            val locators = byteArrayOf(10) + "blossom-v1".encodeToByteArray() + varint(locator.size) + locator
+            val reference =
+                byteArrayOf(1) + hash.hexToByteArray() + byteArrayOf(0, 0, 0x10, 0) +
+                    byteArrayOf(0, 0, 0, 0, 0x6b, 0x53, 0x0c, 0x80.toByte()) + varint(locators.size) + locators
+            val expected =
+                byteArrayOf(4) + a.hexToByteArray() + b.hexToByteArray() + byteArrayOf(0, 0, 0) +
+                    byteArrayOf(32) + "ee".repeat(32).hexToByteArray() + welcome +
+                    byteArrayOf(16, 15) + "wss://relay.one".encodeToByteArray() + reference
+            assertContentEquals(expected, Base64.decode(sw.content()))
+            val parsed = assertNotNull(SiblingWelcome.parse(sw.content()))
+            assertEquals(4, parsed.version)
+            assertEquals(tree, parsed.ratchetTree)
+            assertContentEquals(welcome, parsed.welcome)
+            // Version 4 may forward nothing, and keeps version 3's rules otherwise.
+            val gen = "0c".repeat(32)
+            assertEquals(sw.content(), SiblingWelcome(4, a, b, keyPackageRef = "ee".repeat(32), welcome = welcome, relays = relays, ratchetTree = tree).content())
+            assertNotNull(SiblingWelcome.parse(SiblingWelcome(4, a, b, gen, null, false, "ee".repeat(32), welcome, relays, tree).content()))
+            assertFailsWith<IllegalArgumentException> { SiblingWelcome(4, a, b, gen, null, true, "ee".repeat(32), welcome, relays, tree) }
+            assertFailsWith<IllegalArgumentException> { SiblingWelcome(4, a, b, keyPackageRef = "ee", welcome = welcome, relays = relays) }
+            assertFailsWith<IllegalArgumentException> { SiblingWelcome(3, a, b, null, null, true, "ee", welcome, relays, tree) }
+            // Without its reference, or with trailing bytes, it does not decode.
+            val bytes = Base64.decode(sw.content())
+            assertNull(SiblingWelcome.parse(Base64.encode(bytes.copyOf(bytes.size - reference.size))))
+            assertNull(SiblingWelcome.parse(Base64.encode(bytes + byteArrayOf(0))))
+        }
+
+    /** A QUIC-style variable-length integer prefix, as `opaque<V>` writes it. */
+    private fun varint(n: Int): ByteArray =
+        when {
+            n < 64 -> byteArrayOf(n.toByte())
+            n < 16384 -> byteArrayOf((0x40 or (n shr 8)).toByte(), (n and 0xff).toByte())
+            else -> error("too long for this test")
         }
 
     private data class Quad(
