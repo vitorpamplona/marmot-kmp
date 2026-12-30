@@ -536,7 +536,9 @@ class DeviceGroupSignIns(
                     }
             }
             // Only a complete read decides whether a listed sign-in still holds a KeyPackage.
-            if (read.complete) entries.replaceAll { slot, e -> e.copy(signedIn = slot in holds) }
+            if (read.complete) {
+                for (slot in entries.keys.toList()) entries[slot] = entries.getValue(slot).copy(signedIn = slot in holds)
+            }
             val kept =
                 entries.values
                     .sortedByDescending { it.lastSeenAt }
