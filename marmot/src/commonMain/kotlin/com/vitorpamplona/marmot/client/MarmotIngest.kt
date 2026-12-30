@@ -290,6 +290,12 @@ private suspend fun MarmotManager.afterJoin(
             // baseline instead, and the change it made is never shown.
             recordRetentionForCurrentEpoch(result.nostrGroupId)
             syncGroupSystemRows(result.nostrGroupId)
+            // Another account's Welcome is an invitation the user answers. One this account wrote
+            // itself (another of its installs added this one outside a device group) is a chat it
+            // already holds, which MDK does not present as an invitation either.
+            // The author is the GroupInfo signer's account: a kind 442 rumor's own author is ephemeral.
+            val author = result.welcomeAuthor ?: rumor.pubKey.takeIf { rumor.kind != MarmotPqWelcomeV1.KIND }
+            if (author != signer.pubKey) noteInvitation(result.nostrGroupId, inviter = author, welcomeId = rumor.id, forwardedConfirmed = false)
             MarmotIngestResult.JoinedGroup(
                 nostrGroupId = result.nostrGroupId,
                 needsKeyPackageRotation = result.needsKeyPackageRotation,
@@ -360,6 +366,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
+            if (result.selfRemovedLeaves.isNotEmpty()) deviceGroups?.onSelfRemoved(result.groupId, result.selfRemovedLeaves)
             MarmotIngestResult.Commit(result)
         }
 

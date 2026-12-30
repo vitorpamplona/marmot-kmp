@@ -352,7 +352,8 @@ class DeviceGroupTimingTest {
             a.ingest(b.groups.topUpSiblings(built))
             val chat = "a9".repeat(32)
             val created = a.groups.createChat(chat, relays, null, listOf(invite(c)), built)
-            val carrier = created.deviceGroupEvents.single()
+            // The founder's implicit accept goes out ahead of the Welcomes: the carrier is last.
+            val carrier = created.deviceGroupEvents.last()
             // No relay has answered yet: the carrier's outcome is unresolved, so no other goes out.
             b.groups.heartbeatSent(0)
             a.ingest(listOf(assertNotNull(b.groups.heartbeatDue(built + 700))))
@@ -383,7 +384,7 @@ class DeviceGroupTimingTest {
                 a.groups
                     .createChat(chat, relays, null, listOf(invite(c)), built)
                     .deviceGroupEvents
-                    .single()
+                    .last() // after the founder's implicit accept
             a.groups.onDeviceGroupEventPublished(carrier.signedEvent.id, accepted = false, at = built + 1)
             // Nothing was accepted, so no time is recorded: the Welcome goes again without waiting for B.
             val again = a.groups.siblingWelcomeRepairs(built + 2).single()
