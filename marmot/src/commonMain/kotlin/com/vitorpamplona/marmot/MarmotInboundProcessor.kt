@@ -214,6 +214,8 @@ sealed class WelcomeResult {
     data class Joined(
         val nostrGroupId: HexKey,
         val needsKeyPackageRotation: Boolean,
+        /** The account whose leaf signed the Welcome's GroupInfo: who invited this one. Null when unknown. */
+        val welcomeAuthor: HexKey? = null,
     ) : WelcomeResult()
 
     /**
@@ -700,9 +702,10 @@ class MarmotInboundProcessor(
         // NostrGroupData extension. The h-tag hint (if any) is validated inside,
         // and a Welcome for a group we are still a live member of is refused
         // there, after decoding, whatever its tags said.
+        var welcomeAuthor: HexKey? = null
         val nostrGroupId =
             try {
-                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission) { welcomeAuthor = it }.second
             } catch (e: PeerPqKeyUnconfirmedException) {
                 val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
                 Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
@@ -726,6 +729,7 @@ class MarmotInboundProcessor(
         return WelcomeResult.Joined(
             nostrGroupId = nostrGroupId,
             needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+            welcomeAuthor = welcomeAuthor,
         )
     }
 
