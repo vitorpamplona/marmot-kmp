@@ -303,6 +303,23 @@ object HistoryBundles {
         return out
     }
 
+    /**
+     * Whether [split] at [maxBytes] would leave out an event of [events] for its size alone: one too
+     * large for any bundle of that bound. An inline history then goes through Blossom instead, whose
+     * bundles are larger (MDK D77, "or with an event too large for one").
+     */
+    fun leftOut(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): Boolean =
+        events.any { e ->
+            e.epoch <= MAX_NUMBER &&
+                e.event.createdAt in 0..MAX_NUMBER &&
+                (e.retention ?: 0) in 0..MAX_NUMBER &&
+                encode(chat, e.position, e.position, listOf(e)).encodeToByteArray().size > maxBytes
+        }
+
     /** The parsed content of a bundle that passed the whole-bundle checks; [events] passed their own. */
     class Parsed(
         val chat: HexKey,

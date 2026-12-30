@@ -4248,6 +4248,22 @@ class MarmotManager(
     }
 
     /**
+     * Replacements for every active KeyPackage due for its periodic refresh at [now], 6 to 7 days
+     * after it was made (`foundation/key-packages.md`, "Refreshing a slot"), to publish. Run it on a
+     * timer; [nextKeyPackageRefreshAt] says when the next falls due.
+     */
+    suspend fun refreshAgedKeyPackages(
+        relays: List<NormalizedRelayUrl>,
+        now: Long = TimeUtils.now(),
+    ): List<KeyPackageEvent> {
+        val due = keyPackageRotationManager.slotsDueForRefresh(now) - keyPackageRotationManager.slotsOfDroppedCiphersuites()
+        return due.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    }
+
+    /** When the next active KeyPackage's periodic refresh falls due; null without one. */
+    suspend fun nextKeyPackageRefreshAt(): Long? = keyPackageRotationManager.nextRefreshDueAt()
+
+    /**
      * Tell the manager that [event], a KeyPackage this manager minted, was
      * acknowledged by at least one relay.
      *

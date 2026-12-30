@@ -213,6 +213,8 @@ class DeviceGroupWorkTest {
         c: Device,
     ): List<OutboundGroupEvent> {
         a.ingest(b.groups.topUpSiblings(now))
+        // A's invitation decisions reach B before the Add (mdk#3556).
+        a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
         val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
         c.manager.ingest(add.result.event!!.signedEvent)
         return add.deviceGroupEvents

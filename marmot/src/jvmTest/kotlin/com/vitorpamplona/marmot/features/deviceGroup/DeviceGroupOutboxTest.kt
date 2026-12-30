@@ -318,7 +318,10 @@ class DeviceGroupOutboxTest {
             val c = PersistentDevice(KeyPair())
             c.groups.start()
 
-            b.groups.topUpSiblings(now).forEach { a.manager.ingest(it.signedEvent) }
+            val topUp = b.groups.topUpSiblings(now)
+            topUp.forEach { a.manager.ingest(it.signedEvent) }
+            // The hand-offs are owed in B's outbox too; a relay took them.
+            b.groups.ackOutbox(topUp.map { it.signedEvent.id })
             val chat = "b2".repeat(32)
             val created = a.groups.createChat(chat, relays, null, listOf(invite(c)), now)
             created.deviceGroupEvents.forEach { b.manager.ingest(it.signedEvent) }
@@ -326,6 +329,8 @@ class DeviceGroupOutboxTest {
             // Simulate B receiving A's broadcast request (`BROADCAST_REQUEST_KIND`) and crashing before peekOutbox.
             val startBroadcast = b.groups.broadcastDue(now, start = true)
             startBroadcast.forEach { a.manager.ingest(it.signedEvent) }
+            // B's broadcast is owed in its outbox too; a relay took it.
+            b.groups.ackOutbox(startBroadcast.map { it.signedEvent.id })
             val expectedBroadcastIds = a.groups.peekOutbox().map { it.signedEvent.toJson() }
             assertTrue(expectedBroadcastIds.isNotEmpty())
 
@@ -336,7 +341,8 @@ class DeviceGroupOutboxTest {
             assertEquals(1, expectedHandoffJson.size)
 
             a.restart()
-            assertEquals(expectedBroadcastIds, a.groups.peekOutbox().map { it.signedEvent.toJson() })
+            // The KeyPackage request is owed in A's outbox too.
+            assertEquals(expectedBroadcastIds + kpRequest.signedEvent.toJson(), a.groups.peekOutbox().map { it.signedEvent.toJson() })
 
             b.restart()
             assertEquals(expectedHandoffJson, b.groups.peekOutbox().map { it.signedEvent.toJson() })
@@ -370,7 +376,7 @@ class DeviceGroupOutboxTest {
             // Verify legacy drainOutbox still clears synchronously for existing callers.
             @Suppress("DEPRECATION")
             val drained = a.groups.drainOutbox()
-            assertContentEquals(expectedBroadcastIds, drained.map { it.signedEvent.toJson() })
+            assertContentEquals(expectedBroadcastIds + listOf(kpRequest, kpRequest2, kpRequest3).map { it.signedEvent.toJson() }, drained.map { it.signedEvent.toJson() })
             @Suppress("DEPRECATION")
             assertTrue(a.groups.drainOutbox().isEmpty())
 

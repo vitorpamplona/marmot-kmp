@@ -65,6 +65,7 @@ import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
+import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageSlots
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.marmot.protocolCore.GroupLifecycleState
@@ -211,6 +212,36 @@ class MarmotDeviceGroupManager internal constructor(
             }
         }
     }
+
+    /**
+     * [withOutboxNotifyLock] when [lock] is free now; null without running [block] when it is held
+     * (by another operation, or by a store callback of this manager's own), so a user's change never
+     * waits on, or deadlocks against, a pass that is running.
+     */
+    private suspend inline fun <T> withOutboxNotifyLockOrNull(block: () -> T): T? {
+        if (!lock.tryLock()) return null
+        var shouldNotify = false
+        try {
+            return try {
+                block()
+            } finally {
+                if (outboxDirtyForCallback) {
+                    outboxDirtyForCallback = false
+                    shouldNotify = true
+                }
+                lock.unlock()
+            }
+        } finally {
+            if (shouldNotify) notifyOutboxUpdated()
+        }
+    }
+
+    /**
+     * A small-state change made while [lock] was held: every item is owed again, and the next
+     * [refresh] or [ackOutbox] records that durably and sends it ([reconcilePendingOutboxWork]).
+     */
+    @Volatile
+    private var smallStateOwedUnlocked = false
 
     private fun notifyOutboxUpdated() {
         val callback = onOutboxUpdated ?: return
@@ -404,6 +435,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (remaining.size == outbox.size) return@withOutboxNotifyLock
             outboxStore.save(DeviceGroupOutbox(remaining))
             outbox = remaining
+            noteBroadcastAcked()
             reconcilePendingOutboxWork(TimeUtils.now())
         }
     }
@@ -745,7 +777,119 @@ class MarmotDeviceGroupManager internal constructor(
             }
         val approval = DeviceGroupTrust.Approval(newDeviceSlot, now, DeviceGroupTrust.Outcome.PENDING, keyPackage.leafNode.signatureKey.toHexKey())
         saveTrust(trust().let { it.copy(approvals = it.approvals.filterNot { a -> a.slot == newDeviceSlot } + approval) })
-        return Staged(nostrId, staged, isFounding = isFounding, linkKeyPackageEventId = link.keyPackageEventId, linkKeyPackage = keyPackage)
+        return Staged(nostrId, staged, isFounding = isFounding, linkKeyPackageEventId = link.keyPackageEventId, linkKeyPackage = keyPackage).also {
+            approvalInputs[it] = LinkInputs(link, keyPackageMessage, newDeviceSlot, label, settings, client, platform, now)
+        }
+    }
+
+    /** What [approve] was called with, so [linkWelcomesDue] can make the Add again while the link waits. */
+    private class LinkInputs(
+        val link: ConfirmedLink,
+        val keyPackageMessage: ByteArray,
+        val slot: HexKey,
+        val label: String,
+        val settings: Int,
+        val client: String,
+        val platform: String,
+        val approvedAt: Long,
+    )
+
+    /** The inputs of each [approve] whose [Staged] is not applied yet (by identity). */
+    private val approvalInputs = HashMap<Staged, LinkInputs>()
+
+    /**
+     * A link this device approved, from [applyStaged] until the new device's first Commit decides it
+     * (MDK `follow_link_publications`): the Add's Commit is retried until it lands, and its Welcome is
+     * published again every [WELCOME_REDELIVER_SECS] until a relay took it, for [LINK_RETRY_SECS] after
+     * the approval. In memory: after a restart [checkLinkDeadlines] still undoes a link not taken up.
+     */
+    private class LinkPublication(
+        val inputs: LinkInputs,
+        val nostrGroupId: HexKey,
+        val welcomeBytes: ByteArray?,
+        val keyPackageEventId: HexKey,
+        val keyPackage: MlsKeyPackage?,
+        var committed: Boolean,
+        var delivered: Boolean = false,
+        var redeliverAt: Long = 0,
+    )
+
+    private val linkPublications = LinkedHashMap<HexKey, LinkPublication>()
+
+    /** A link's Welcome to publish again ([linkWelcomesDue]); report a relay's acceptance with [linkWelcomeDelivered]. */
+    class LinkWelcome(
+        val slot: HexKey,
+        val welcome: WelcomeDelivery,
+    )
+
+    /** Whether a link this device approved for [slot] still waits for its Commit to land or its Welcome to reach a relay. */
+    fun linkPending(slot: HexKey): Boolean = linkPublications[slot]?.let { !it.committed || !it.delivered } == true
+
+    /** A relay took the Welcome of the link to [slot]: it is not published again. */
+    fun linkWelcomeDelivered(slot: HexKey) {
+        linkPublications[slot]?.delivered = true
+    }
+
+    private suspend fun linkCommitted(pub: LinkPublication): Boolean {
+        val approval = trust().approvals.firstOrNull { it.slot == pub.inputs.slot } ?: return false
+        val entry = roster()?.device(pub.inputs.slot) ?: return false
+        return entry.tagSignatureKey == null || entry.tagSignatureKey == approval.leafSignatureKey
+    }
+
+    /**
+     * For each link this device approved and the new device has not decided yet: retries an Add whose
+     * Commit no relay confirmed (the same Commit while its publish is unresolved, a fresh one once it
+     * was dropped), and returns the Welcomes of committed links that no relay took yet, at most every
+     * [WELCOME_REDELIVER_SECS]. A link whose Commit did not land within [LINK_RETRY_SECS] of its
+     * approval fails. Only the new device's first Commit makes a link (MDK `decide_device_links`).
+     */
+    suspend fun linkWelcomesDue(now: Long): List<LinkWelcome> {
+        val m = manager ?: return emptyList()
+        val out = ArrayList<LinkWelcome>()
+        for (pub in linkPublications.values.toList()) {
+            val slot = pub.inputs.slot
+            val approval = trust().approvals.firstOrNull { it.slot == slot }
+            if (approval == null || approval.outcome != DeviceGroupTrust.Outcome.PENDING) {
+                linkPublications.remove(slot)
+                continue
+            }
+            if (!pub.committed) pub.committed = linkCommitted(pub)
+            if (now >= pub.inputs.approvedAt + LINK_RETRY_SECS) {
+                linkPublications.remove(slot)
+                if (!pub.committed) {
+                    Log.w(TAG) { "the Add of ${slot.take(8)} never landed in the device group; the link failed" }
+                    saveTrust(trust().let { t -> t.copy(approvals = t.approvals.map { if (it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.PENDING) it.copy(outcome = DeviceGroupTrust.Outcome.FAILED) else it }) })
+                }
+                continue
+            }
+            if (!pub.committed) {
+                try {
+                    if (m.lifecycle(pub.nostrGroupId) == GroupLifecycleState.PENDING_PUBLISH) {
+                        m.retryPendingPublishObligations(pub.nostrGroupId)
+                        refresh()
+                        pub.committed = linkCommitted(pub)
+                    } else {
+                        // The Commit is gone (no relay took it, or the group moved past it): make the Add again.
+                        val i = pub.inputs
+                        val applied = applyStaged(approve(i.link, i.keyPackageMessage, i.slot, i.label, i.approvedAt, i.settings, i.client, i.platform))
+                        applied.welcome?.let { welcome ->
+                            linkPublications[slot]?.redeliverAt = now + WELCOME_REDELIVER_SECS
+                            out.add(LinkWelcome(slot, welcome))
+                        }
+                        continue
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "could not retry the Add of ${slot.take(8)} yet", e)
+                    continue
+                }
+            }
+            val welcomeBytes = pub.welcomeBytes
+            if (!pub.committed || pub.delivered || welcomeBytes == null || now < pub.redeliverAt) continue
+            pub.redeliverAt = now + WELCOME_REDELIVER_SECS
+            out.add(LinkWelcome(slot, m.wrapDeviceGroupWelcome(pub.nostrGroupId, welcomeBytes, pub.keyPackageEventId, pub.keyPackage)))
+        }
+        return out
     }
 
     /**
@@ -802,6 +946,15 @@ class MarmotDeviceGroupManager internal constructor(
             "The link does not name the group this device offered to create"
         }
         val tagKey = tagPublicKey(f.tagSeed, checkNotNull(f.leaf.ciphersuite.engine))
+        // `Founding`: the creator's entry announces the KeyPackage it last put in its primary slot, if any
+        // (`device-group.md`, "Slot announcements"), so its siblings read that publication as its own.
+        val lastPrimary =
+            manager
+                ?.keyPackageRotationManager
+                ?.getBundle(ownSlot)
+                ?.keyPackage
+                ?.reference()
+                ?.toHexKey()
         val ownEntry =
             DeviceEntryV1(
                 slot = ownSlot,
@@ -810,6 +963,7 @@ class MarmotDeviceGroupManager internal constructor(
                 client = client,
                 platform = platform,
                 linkedAt = now,
+                announcedKeyPackage = lastPrimary,
                 tagSignatureKey = tagKey.toHexKey(),
                 historyKey = HistoryKeys.publicKeyHex(f.tagSeed, checkNotNull(f.leaf.ciphersuite.engine)),
             )
@@ -1038,6 +1192,92 @@ class MarmotDeviceGroupManager internal constructor(
         lock.withLock {
             val entry = checkNotNull(roster()?.device(ownSlot)) { "The roster does not list this device" }
             return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(withOwnFields(entry).copy(announcedKeyPackage = keyPackageRef))))
+        }
+
+    /** What [keyPackageGate] says about putting a KeyPackage into one of this device's slots now. */
+    enum class KeyPackageGate {
+        /** No device group, or the roster already names it (primary), or its suite is advertised and settled (secondary). */
+        PUBLISH,
+
+        /** A primary-slot KeyPackage the roster entry does not name: [stageAnnouncement] first, publish once it applied. */
+        ANNOUNCE,
+
+        /** A secondary-slot KeyPackage whose suite this device's leaf does not advertise: [stageCiphersuiteAdvertisement] first. */
+        ADVERTISE,
+
+        /** Its suite is advertised, but siblings get [SECONDARY_ADVERTISEMENT_DWELL_SECS] to learn it first. */
+        WAIT,
+
+        /** A slot of this device it can neither announce nor advertise into (no own entry, an unknown slot). */
+        HOLD,
+    }
+
+    /**
+     * When this device's own leaf in the trusted device group was first seen advertising each suite,
+     * after it had been seen not to (MDK `secondary_advertised_since`). A suite already advertised at
+     * the first look counts as settled: siblings had the Commit that advertised it before this run.
+     */
+    private val advertisedSince = HashMap<Int, Long>()
+    private val seenUnadvertised = HashSet<Int>()
+
+    /**
+     * `Slot announcements`, the publication gate (MDK `slot_announcement.rs`): whether the KeyPackage
+     * [keyPackageRef] of [ciphersuite] may go into this device's slot [dTag] now. A device that trusts
+     * a device group publishes to its primary slot only a KeyPackage its own roster entry names, never
+     * after a timeout; into a derived secondary slot only once its leaf advertises the suite and
+     * [SECONDARY_ADVERTISEMENT_DWELL_SECS] passed since it started to. Publishing a secondary never
+     * touches `announced_key_package`. Every failure to read the roster holds publication back.
+     */
+    suspend fun keyPackageGate(
+        keyPackageRef: HexKey,
+        dTag: HexKey,
+        ciphersuite: Int,
+        now: Long,
+    ): KeyPackageGate {
+        val t = trust()
+        if (!t.trustsDeviceGroup || t.unlinked) return KeyPackageGate.PUBLISH
+        val roster = roster() ?: return KeyPackageGate.HOLD
+        val entry = roster.device(ownSlot) ?: return KeyPackageGate.HOLD
+        if (dTag == ownSlot) return if (entry.announcedKeyPackage == keyPackageRef) KeyPackageGate.PUBLISH else KeyPackageGate.ANNOUNCE
+        if (ciphersuite == MlsCiphersuite.DEFAULT.id || KeyPackageSlots.deriveSuiteSlotHex(ownSlot, ciphersuite) != dTag) return KeyPackageGate.HOLD
+        if (!ownLeafAdvertises(ciphersuite)) {
+            seenUnadvertised.add(ciphersuite)
+            advertisedSince.remove(ciphersuite)
+            return KeyPackageGate.ADVERTISE
+        }
+        if (ciphersuite !in seenUnadvertised) return KeyPackageGate.PUBLISH
+        val since = advertisedSince.getOrPut(ciphersuite) { now }
+        if (now < since + SECONDARY_ADVERTISEMENT_DWELL_SECS) return KeyPackageGate.WAIT
+        seenUnadvertised.remove(ciphersuite)
+        return KeyPackageGate.PUBLISH
+    }
+
+    /** When a [KeyPackageGate.WAIT] for [ciphersuite] ends; null when nothing waits. */
+    fun secondaryDwellEndsAt(ciphersuite: Int): Long? = advertisedSince[ciphersuite]?.takeIf { ciphersuite in seenUnadvertised }?.plus(SECONDARY_ADVERTISEMENT_DWELL_SECS)
+
+    private fun ownLeafAdvertises(ciphersuite: Int): Boolean {
+        val view = deviceGroup()?.view() ?: return false
+        return view.leafCapabilities(view.myLeafIndex)?.ciphersuites?.contains(ciphersuite) == true
+    }
+
+    /**
+     * The self-update that makes this device's leaf in its device group advertise [ciphersuite], so a
+     * KeyPackage in that suite's derived slot reads as this device's (`Slot announcements`). Null when
+     * it already does. Publish, then [applyStaged].
+     */
+    suspend fun stageCiphersuiteAdvertisement(ciphersuite: Int): Staged? =
+        lock.withLock {
+            val nostrId = checkNotNull(trust().trustedNostrGroupId) { "No device group is trusted" }
+            val view = checkNotNull(groupManager.getGroup(nostrId)).view()
+            val caps = checkNotNull(view.leafCapabilities(view.myLeafIndex))
+            if (ciphersuite in caps.ciphersuites) return@withLock null
+            val leaf = checkNotNull(view.leafNode(view.myLeafIndex))
+            val staged =
+                groupManager.stageOwn(nostrId) { clone ->
+                    clone.advertiseInNextCommit(caps.copy(ciphersuites = caps.ciphersuites + ciphersuite), leaf.extensions)
+                    clone.commit()
+                }
+            return@withLock Staged(nostrId, staged)
         }
 
     /**
@@ -1295,6 +1535,12 @@ class MarmotDeviceGroupManager internal constructor(
             } else {
                 null
             }
+        // An Add under a link is followed until the new device decides it ([linkWelcomesDue]).
+        val inputs = approvalInputs.remove(staged)
+        if (m != null && inputs != null && staged.linkKeyPackageEventId != null) {
+            linkPublications[inputs.slot] =
+                LinkPublication(inputs, staged.nostrGroupId, staged.welcomeBytes, staged.linkKeyPackageEventId, staged.linkKeyPackage, committed = canonical, redeliverAt = if (canonical) TimeUtils.now() + WELCOME_REDELIVER_SECS else 0)
+        }
         refresh()
         return Applied(event, welcome)
     }
@@ -1537,7 +1783,7 @@ class MarmotDeviceGroupManager internal constructor(
         inventoryExpiresAt = 0
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
         // Destination activation broadcasts the small state and asks the new siblings for theirs.
-        if (manager != null) broadcastDueInternal(TimeUtils.now(), start = true, persistToOutbox = true)
+        if (manager != null) broadcastDueLocked(TimeUtils.now(), start = true)
     }
 
     /** Whether this device waits to make a move it joined ([DeviceGroupTrust.move]); it answers no pairing Request meanwhile. */
@@ -1956,16 +2202,17 @@ class MarmotDeviceGroupManager internal constructor(
         prepared: PreparedIssuedKeyPackages,
         batches: List<List<ByteArray>>,
         now: Long,
-    ) {
+    ): List<OutboundGroupEvent> {
         val key = toSlot to ciphersuite
         unqueuedKeyPackages.getOrPut(key) { HashSet() }.addAll(prepared.refs)
         keyPackageStore.save(prepared.updatedStore)
-        enqueueOutbox(
+        val events =
             batches.map {
                 deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, toSlot, it).content(), now)
-            },
-        )
+            }
+        enqueueOutbox(events)
         forgetUnqueued(key, prepared.refs)
+        return events
     }
 
     private fun forgetUnqueued(
@@ -1977,31 +2224,10 @@ class MarmotDeviceGroupManager internal constructor(
         if (unqueued.isEmpty()) unqueuedKeyPackages.remove(key)
     }
 
-    private suspend fun issue(
-        toSlot: HexKey,
-        count: Int,
-        now: Long,
-        ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
-    ): List<ByteArray> {
-        val prepared = prepareIssued(toSlot, count, now, ciphersuite) ?: return emptyList()
-        keyPackageStore.save(prepared.updatedStore)
-        forgetUnqueued(toSlot to ciphersuite.id, prepared.refs)
-        return prepared.messages
-    }
-
     private fun mlsMessage(keyPackage: ByteArray): ByteArray =
         TlsWriter()
             .also { MlsMessage(wireFormat = WireFormat.KEY_PACKAGE, payload = keyPackage).encodeTls(it) }
             .toByteArray()
-
-    private suspend fun handOff(
-        toSlot: HexKey,
-        packages: List<ByteArray>,
-        now: Long,
-    ): List<OutboundGroupEvent> =
-        PrivateKeyPackageHandOff.batches(packages).map {
-            deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, toSlot, it).content(), now)
-        }
 
     /** Asks [fromSlot] for [want] private KeyPackages (459). */
     suspend fun requestKeyPackages(
@@ -2016,11 +2242,12 @@ class MarmotDeviceGroupManager internal constructor(
         want: Int,
         now: Long,
         ciphersuite: MlsCiphersuite,
-    ): OutboundGroupEvent = deviceGroupEvent(PrivateKeyPackageRequest.KIND, PrivateKeyPackageRequest(ownSlot, fromSlot, want, ciphersuite.id).content(), now)
+    ): OutboundGroupEvent = deviceGroupEvent(PrivateKeyPackageRequest.KIND, PrivateKeyPackageRequest(ownSlot, fromSlot, want, ciphersuite.id).content(), now).also { queue(listOf(it), "a private KeyPackage request") }
 
     /**
      * "Issuing": for each sibling whose stock (handed, unconsumed, before halfway) is below 5, issue
-     * enough to bring it to 10 and hand them over. Returns the hand-offs to publish.
+     * enough to bring it to 10 and hand them over. Returns the hand-offs, already queued in the durable
+     * outbox ([peekOutbox] / [ackOutbox]); a sibling the outbox has no room for waits for a later pass.
      */
     suspend fun topUpSiblings(now: Long): List<OutboundGroupEvent> {
         if (!ownLeafTagged()) return emptyList()
@@ -2049,8 +2276,17 @@ class MarmotDeviceGroupManager internal constructor(
                 // One issued under a key this device no longer holds counts toward no stock: the sibling gets fresh ones.
                 val stock = stocks[device.slot to suiteId] ?: 0
                 if (stock >= STOCK_LOW) continue
-                val packages = issue(device.slot, STOCK_TARGET - stock, now, suite)
-                if (packages.isNotEmpty()) out.addAll(handOff(device.slot, packages, now))
+                // Owed until a relay took it: stored and queued in the outbox together, and only
+                // while it has room, so a hand-off is never issued and then lost.
+                withOutboxNotifyLock {
+                    val prepared = prepareIssued(device.slot, STOCK_TARGET - stock, now, suite) ?: return@withOutboxNotifyLock
+                    val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
+                    if (!hasOutboxCapacity(batches.size)) {
+                        Log.w(TAG) { "the top-up of ${device.slot.take(8)} waits for room in the device-group outbox" }
+                        return@withOutboxNotifyLock
+                    }
+                    out.addAll(storeAndQueueHandOff(device.slot, suite.id, prepared, batches, now))
+                }
             }
         }
         return out
@@ -2290,7 +2526,21 @@ class MarmotDeviceGroupManager internal constructor(
         val entry = roster()?.device(slot) ?: return emptyList()
         if (entry.status != DeviceStatusV1.ACTIVE || !entry.addToAllChats) return emptyList()
         val deviceGroupId = t.trustedNostrGroupId
-        return groupManager.activeGroupIds().filter { it != deviceGroupId }.mapNotNull { chat -> addSiblingToChat(chat, slot, now)?.takeIf { it.missing.isEmpty() } }
+        // A chat holding an invitation decision waits until a broadcast of this device's small state
+        // reached the new device, so the decision lands before the chat's Welcome (mdk#3556).
+        val reached = decisionsReached(slot, entry.linkedAt)
+        if (!reached) Log.d(TAG) { "chats holding an invitation decision wait for a broadcast to reach ${slot.take(8)}" }
+        return groupManager
+            .activeGroupIds()
+            .filter { it != deviceGroupId && (reached || !holdsInvitationDecision(it)) }
+            .mapNotNull { chat -> addSiblingToChat(chat, slot, now)?.takeIf { it.missing.isEmpty() } }
+    }
+
+    private suspend fun holdsInvitationDecision(nostrGroupId: HexKey): Boolean {
+        val mlsId = groupManager.getGroup(nostrGroupId)?.groupId?.toHexKey() ?: return false
+        val s = sync()
+        val gen = s.generations[mlsId] ?: return false
+        return s.held("$mlsId/invite/$gen") != null
     }
 
     /** When the next paced linked-device chat Add may go ([pacedAddNewDeviceToChats]); null with none owed. */
@@ -2318,7 +2568,10 @@ class MarmotDeviceGroupManager internal constructor(
         val entry = roster()?.device(slot) ?: return emptyList()
         if (entry.status != DeviceStatusV1.ACTIVE || !entry.addToAllChats) return emptyList()
         val deviceGroupId = t.trustedNostrGroupId
-        val chats = groupManager.activeGroupIds().filter { it != deviceGroupId }
+        // As in [addNewDeviceToChats]: a chat holding an invitation decision waits for a broadcast to
+        // reach the new device (mdk#3556).
+        val reached = decisionsReached(slot, entry.linkedAt)
+        val chats = groupManager.activeGroupIds().filter { it != deviceGroupId && (reached || !holdsInvitationDecision(it)) }
         linkedAddLock.withLock { linkedAddBackoff.entries.removeAll { (_, until) -> now >= until || until - now > LINKED_ADD_FAILURE_BACKOFF_SECS } }
         for (chat in chats) {
             if (linkedAddLock.withLock { linkedAddBackoff.containsKey(chat to slot) }) continue
@@ -2371,6 +2624,8 @@ class MarmotDeviceGroupManager internal constructor(
             }
         val kps = keyPackages()
         keyPackageStore.save(kps.copy(repairs = kps.repairs.filter { now < it.notAfter } + repairs))
+        // Owed until a relay took them; one the outbox had no room for goes again as a repair.
+        queue(events, "sibling Welcomes")
         return events
     }
 
@@ -2450,6 +2705,7 @@ class MarmotDeviceGroupManager internal constructor(
             out.add(deviceGroupEvent(SiblingWelcome.KIND, r.content, now).also { carrierHandedOff(it, r.toSlot, r.ref, now) })
         }
         keyPackageStore.save(keyPackages().copy(repairs = kept))
+        queue(out, "sibling Welcome repairs")
         return out
     }
 
@@ -2694,7 +2950,7 @@ class MarmotDeviceGroupManager internal constructor(
         if (version > SmallStateItem.MAX_NUMBER) return emptyList()
         val item = SmallStateItem.Invite(mlsId, gen, accept = false, version = version)
         syncStore.save(s.merge(item).first)
-        return sendItems(listOf(item), now)
+        return sendOwedItems(listOf(item), now)
     }
 
     /** A user change of `pin`, `mute` or `archive` ([value]: `true`, `false` or a mute time). */
@@ -2710,7 +2966,7 @@ class MarmotDeviceGroupManager internal constructor(
         val held = s.held("$mlsId/$name") as? SmallStateItem.Versioned
         val item = SmallStateItem.Versioned(mlsId, name, value, (held?.version ?: 0) + 1, RandomInstance.bytes(16).toHexKey())
         syncStore.save(s.merge(item).first)
-        return sendItems(listOf(item), now)
+        return sendOwedItems(listOf(item), now)
     }
 
     /** The user read up to the message sent in [epoch] at [createdAt] with [eventId]; positions only move forward. */
@@ -2726,7 +2982,7 @@ class MarmotDeviceGroupManager internal constructor(
         val (next, won) = sync().merge(item)
         if (!won) return emptyList()
         syncStore.save(next)
-        return sendItems(listOf(item), now)
+        return sendOwedItems(listOf(item), now)
     }
 
     private suspend fun sendItems(
@@ -2738,29 +2994,186 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     /**
+     * A local change of [items] made owed to the siblings (`account-sync.md`, MDK `send_owed_small_state`):
+     * the updates go into the durable outbox ([peekOutbox] / [ackOutbox]) and stay there until a relay
+     * took them, restarts included. While this device's own leaf is untagged (siblings refuse its small
+     * state, mdk#3680) or the outbox has no room, nothing is encrypted now: every held item is owed
+     * again, durably, and goes out with the first [refresh] or [ackOutbox] that finds the leaf tagged
+     * and room. Returns the events queued now.
+     */
+    private suspend fun sendOwedItems(
+        items: List<SmallStateItem>,
+        now: Long,
+    ): List<OutboundGroupEvent> {
+        if (!trust().trustsDeviceGroup || items.isEmpty()) return emptyList()
+        val queued =
+            withOutboxNotifyLockOrNull {
+                val payloads = SmallStateMessages.updates(items)
+                if (!ownLeafTagged() || !hasOutboxCapacity(payloads.size)) {
+                    try {
+                        deferSmallStateBroadcastLocked(rewind = true, broadcastRequest = false)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Log.w(TAG, "could not keep a small-state change owed; the next broadcast carries it", e)
+                    }
+                    Log.d(TAG) { "small-state change owed until this device's leaf is tagged and the outbox has room" }
+                    return@withOutboxNotifyLockOrNull emptyList()
+                }
+                payloads.map { deviceGroupEvent(SmallStateMessages.UPDATE_KIND, it, now) }.also { enqueueOutbox(it) }
+            }
+        if (queued == null) smallStateOwedUnlocked = true
+        return queued.orEmpty()
+    }
+
+    /**
+     * Puts [events] in the durable outbox when it has room for all of them, so they stay owed until a
+     * relay took them ([ackOutbox]). Caller holds [lock]. False, with nothing queued, when full.
+     */
+    private suspend fun queueLocked(
+        events: List<OutboundGroupEvent>,
+        what: String,
+    ): Boolean {
+        if (events.isEmpty()) return true
+        if (!hasOutboxCapacity(events.size)) {
+            Log.w(TAG) { "the device-group outbox has no room for $what (${events.size}); it is not sent now" }
+            return false
+        }
+        enqueueOutbox(events)
+        return true
+    }
+
+    private suspend fun queue(
+        events: List<OutboundGroupEvent>,
+        what: String,
+    ): Boolean = if (events.isEmpty()) true else withOutboxNotifyLock { queueLocked(events, what) }
+
+    /**
+     * The devices (slot to `linked_at`) the last broadcast was queued for, and those a relay took it
+     * for ([ackOutbox] acknowledged all of it). Kept in memory: a start broadcast rebuilds both. Until
+     * this process broadcast, a device linked by the stored `lastBroadcast` counts as reached.
+     */
+    private var broadcastFor: Map<HexKey, Long>? = null
+    private var broadcastReached: Map<HexKey, Long>? = null
+    private var broadcastInFlight: Pair<Set<HexKey>, Map<HexKey, Long>>? = null
+    private var lastBroadcastTip: Long? = null
+
+    /** A sibling's broadcast request arrived within the hour of the last answer: answered once the hour is over. */
+    private var broadcastAnswerOwed = false
+
+    /** A start broadcast ([broadcastDue] with `start`) that waited for this device's tag. */
+    private var startBroadcastOwed = false
+
+    private fun linkedBy(
+        roster: DeviceRosterV1?,
+        lastBroadcast: Long,
+    ): Map<HexKey, Long> =
+        roster
+            ?.devices
+            .orEmpty()
+            .filter { lastBroadcast > 0 && it.linkedAt <= lastBroadcast }
+            .associate { it.slot to it.linkedAt }
+
+    /**
+     * Whether a broadcast of this device is owed at [now] (MDK `broadcast_due`): none made yet, the
+     * clock went back, a day passed, the roster lists a device the last one was not made for, the
+     * device group's tip moved more than [BROADCAST_TIP_WINDOW] epochs past the last one's, or a
+     * sibling's request waited out the hour.
+     */
+    private suspend fun broadcastReason(
+        s: AccountSyncState,
+        now: Long,
+        start: Boolean,
+    ): String? {
+        if (start || startBroadcastOwed) return "start"
+        if (s.lastBroadcast == 0L) return "first"
+        if (now < s.lastBroadcast) return "clock"
+        if (now - s.lastBroadcast >= BROADCAST_INTERVAL_SECS) return "daily"
+        val roster = roster()
+        val sent = broadcastFor ?: linkedBy(roster, s.lastBroadcast)
+        if (roster != null && roster.devices.any { sent[it.slot] != it.linkedAt }) return "new device"
+        val tip = deviceGroup()?.epoch
+        val lastTip = lastBroadcastTip
+        if (tip != null && lastTip != null && tip > lastTip + BROADCAST_TIP_WINDOW) return "tip"
+        if (broadcastAnswerOwed && now - s.lastRequestAnswered >= REQUEST_ANSWER_INTERVAL_SECS) return "answer"
+        return null
+    }
+
+    /** Records a full broadcast [events] queued at [now] for the roster as it is. Caller holds [lock]. */
+    private suspend fun recordBroadcastLocked(events: List<OutboundGroupEvent>) {
+        val devices = roster()?.devices.orEmpty().associate { it.slot to it.linkedAt }
+        broadcastFor = devices
+        lastBroadcastTip = deviceGroup()?.epoch
+        broadcastInFlight = events.mapTo(HashSet()) { it.signedEvent.id } to devices
+        if (events.isEmpty()) broadcastReached = devices
+    }
+
+    /** After [ackOutbox] removed [acked]: a broadcast all of whose events a relay took reached its devices. */
+    private fun noteBroadcastAcked() {
+        val (ids, devices) = broadcastInFlight ?: return
+        if (outbox.none { it.signedEvent.id in ids }) {
+            broadcastReached = devices
+            broadcastInFlight = null
+        }
+    }
+
+    /**
+     * Whether a broadcast of this device's small state, invitation decisions included, reached the
+     * device in [slot] linked at [linkedAt]: an Add of it to a chat holding a decision waits for that
+     * (MDK `linked_device_chats.rs`, mdk#3556).
+     */
+    private suspend fun decisionsReached(
+        slot: HexKey,
+        linkedAt: Long,
+    ): Boolean {
+        // Once this process broadcast, only what a relay took counts; before, the stored `lastBroadcast`.
+        val reached = if (broadcastFor != null) broadcastReached.orEmpty() else linkedBy(roster(), sync().lastBroadcast)
+        return reached[slot] == linkedAt
+    }
+
+    /**
      * `Broadcasts`: every item this device holds, when it starts ([start] = true: plus a broadcast
-     * request) or once 24 hours have passed since its last broadcast. Returns the events to publish.
+     * request), or when one is owed (MDK `broadcast_due`): none made yet, a day passed, the roster lists
+     * a device the last one was not made for, the device group's tip moved past the app-message
+     * window, or a sibling's request waited out the hour. Nothing is encrypted while this device's leaf
+     * is untagged (siblings refuse it, mdk#3680); a start broadcast then waits for the tag. The events
+     * are queued in the durable outbox ([peekOutbox] / [ackOutbox]) and returned.
      */
     suspend fun broadcastDue(
         now: Long,
         start: Boolean = false,
-    ): List<OutboundGroupEvent> = broadcastDueInternal(now = now, start = start, persistToOutbox = false)
+    ): List<OutboundGroupEvent> {
+        if (!trust().trustsDeviceGroup) return emptyList()
+        return withOutboxNotifyLock { broadcastDueLocked(now, start) }
+    }
 
-    private suspend fun broadcastDueInternal(
+    private suspend fun broadcastDueLocked(
         now: Long,
         start: Boolean,
-        persistToOutbox: Boolean,
     ): List<OutboundGroupEvent> {
         if (!trust().trustsDeviceGroup) return emptyList()
         val s = sync()
-        if (!start && now - s.lastBroadcast < BROADCAST_INTERVAL_SECS) return emptyList()
+        val reason = broadcastReason(s, now, start) ?: return emptyList()
+        val request = start || startBroadcastOwed
+        if (!ownLeafTagged()) {
+            if (request) startBroadcastOwed = true
+            return emptyList()
+        }
         val updatePayloads = SmallStateMessages.updates(s.items)
-        val needed = updatePayloads.size + (if (start) 1 else 0)
-        if (persistToOutbox) requireOutboxCapacity(needed)
+        if (!hasOutboxCapacity(updatePayloads.size + (if (request) 1 else 0))) {
+            if (request) startBroadcastOwed = true
+            Log.w(TAG) { "the small-state broadcast ($reason) waits for room in the device-group outbox" }
+            return emptyList()
+        }
         val out = ArrayList(updatePayloads.map { deviceGroupEvent(SmallStateMessages.UPDATE_KIND, it, now) })
-        if (start) out.add(deviceGroupEvent(SmallStateMessages.BROADCAST_REQUEST_KIND, SmallStateMessages.BROADCAST_REQUEST, now))
-        if (persistToOutbox && out.isNotEmpty()) enqueueOutbox(out)
-        syncStore.save(s.copy(lastBroadcast = now))
+        if (request) out.add(deviceGroupEvent(SmallStateMessages.BROADCAST_REQUEST_KIND, SmallStateMessages.BROADCAST_REQUEST, now))
+        if (out.isNotEmpty()) enqueueOutbox(out)
+        recordBroadcastLocked(out)
+        startBroadcastOwed = false
+        val answering = broadcastAnswerOwed
+        broadcastAnswerOwed = false
+        Log.d(TAG) { "small-state broadcast ($reason): ${out.size} event(s)" }
+        val latest = sync()
+        syncStore.save(latest.copy(lastBroadcast = now, lastRequestAnswered = if (answering) maxOf(now, latest.lastRequestAnswered) else latest.lastRequestAnswered))
         return out
     }
 
@@ -2780,12 +3193,14 @@ class MarmotDeviceGroupManager internal constructor(
             val items = sync().items
             if (items.isEmpty()) return@withOutboxNotifyLock
             val needed = SmallStateMessages.updates(items).size
-            if (!hasOutboxCapacity(needed)) {
+            if (!ownLeafTagged() || !hasOutboxCapacity(needed)) {
                 deferSmallStateBroadcastLocked(rewind = true, broadcastRequest = false)
-                Log.w(TAG) { "rewound device-group small-state broadcast waits for room in the device-group outbox" }
+                Log.w(TAG) { "rewound device-group small-state broadcast waits for this device's tag and room in the device-group outbox" }
                 return@withOutboxNotifyLock
             }
-            enqueueOutbox(sendItems(items, now))
+            val events = sendItems(items, now)
+            enqueueOutbox(events)
+            recordBroadcastLocked(events)
             val answeredRequest = broadcastRequestPending
             if (rewindBroadcastPending || broadcastRequestPending) {
                 rewindBroadcastPending = false
@@ -2800,20 +3215,26 @@ class MarmotDeviceGroupManager internal constructor(
 
     private suspend fun onBroadcastRequest(now: Long) {
         val s = sync()
-        // At most one answering broadcast an hour.
-        if (now - s.lastRequestAnswered < REQUEST_ANSWER_INTERVAL_SECS) return
+        // At most one answering broadcast an hour; one asked for within it is owed, not dropped
+        // (MDK `answer_owed`): [broadcastDue] makes it once the hour is over.
+        if (now - s.lastRequestAnswered < REQUEST_ANSWER_INTERVAL_SECS) {
+            broadcastAnswerOwed = true
+            return
+        }
         if (!trust().trustsDeviceGroup || s.items.isEmpty()) {
             syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
             return
         }
         val needed = SmallStateMessages.updates(s.items).size
-        if (!hasOutboxCapacity(needed)) {
+        if (!ownLeafTagged() || !hasOutboxCapacity(needed)) {
             deferSmallStateBroadcastLocked(rewind = false, broadcastRequest = true)
-            Log.w(TAG) { "broadcast request answer waits for room in the device-group outbox" }
+            Log.w(TAG) { "broadcast request answer waits for this device's tag and room in the device-group outbox" }
             return
         }
         val events = sendItems(s.items, now)
         if (events.isNotEmpty()) enqueueOutbox(events)
+        recordBroadcastLocked(events)
+        broadcastAnswerOwed = false
         markBroadcastRequestAnswered(now)
         if (rewindBroadcastPending || broadcastRequestPending) {
             rewindBroadcastPending = false
@@ -2921,6 +3342,15 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     private suspend fun reconcilePendingOutboxWork(now: Long) {
+        if (smallStateOwedUnlocked && trust().trustsDeviceGroup) {
+            try {
+                deferSmallStateBroadcastLocked(rewind = true, broadcastRequest = false)
+                smallStateOwedUnlocked = false
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not record owed small state yet", e)
+            }
+        }
         if (pendingKeyPackageRequests.isEmpty() && !rewindBroadcastPending && !broadcastRequestPending) return
         if (!workLoaded) loadWork()
         if (!trust().trustsDeviceGroup) {
@@ -2948,9 +3378,11 @@ class MarmotDeviceGroupManager internal constructor(
                     if (workLoaded) saveWork()
                 } else {
                     val needed = SmallStateMessages.updates(s.items).size
-                    if (hasOutboxCapacity(needed)) {
+                    // Owed small state goes out only from a tagged leaf (mdk#3680): the first refresh after the tag sends it.
+                    if (ownLeafTagged() && hasOutboxCapacity(needed)) {
                         val events = sendItems(s.items, now)
                         if (events.isNotEmpty()) enqueueOutbox(events)
+                        recordBroadcastLocked(events)
                         val answeredRequest = broadcastRequestPending
                         rewindBroadcastPending = false
                         broadcastRequestPending = false
@@ -3143,6 +3575,7 @@ class MarmotDeviceGroupManager internal constructor(
                 addSiblingToChat(chat, sibling.slot, now)?.let { adds.add(it) }
             }
         }
+        queue(outClaims, "gap-fill claims")
         return GapFill(outClaims, adds)
     }
 
@@ -3190,9 +3623,10 @@ class MarmotDeviceGroupManager internal constructor(
         val pages = if (tokens.isEmpty()) listOf(emptyList()) else tokens.chunked(LinkChatInventory.PAGE_SIZE)
         // marmot#527: `closed` counts the chats that take no same-account Add, so the new device can
         // tell its user how many stayed behind. Every page of one revision carries the same count.
-        return pages.mapIndexed { i, page ->
-            deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page, closed).content(), now)
-        }
+        return pages
+            .mapIndexed { i, page ->
+                deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page, closed).content(), now)
+            }.also { queue(it, "the post-link inventory") }
     }
 
     /** Where one of the approver's chats goes in a post-link inventory. */
@@ -3525,7 +3959,8 @@ class MarmotDeviceGroupManager internal constructor(
      * Uploads one bundle's ciphertext to Blossom servers of the app's choosing (BUD-02 `/upload`),
      * returning the base URLs of the servers that hold it now (one to four), or null when no upload
      * succeeded. Set by an app with Blossom servers: a history longer than [MAX_HISTORY_BUNDLES]
-     * inline bundles then goes out as up to [MAX_HISTORY_BUNDLES] bundles of up to
+     * inline bundles, or with an event too large for one, then goes out as up to
+     * [MAX_BLOSSOM_HISTORY_BUNDLES] bundles of up to
      * [BLOSSOM_BUNDLE_MAX_PLAINTEXT] bytes each through Blossom. Without it the newest inline
      * bundles go and the older history is left out.
      */
@@ -3599,10 +4034,12 @@ class MarmotDeviceGroupManager internal constructor(
      * `Sending`: the deliveries of every history this device owes, while its own leaf is tagged: each
      * sibling still in the roster with "bring chat history" on and a history key gets the chat as this
      * device holds it, with its moderation grants and attachment keys. A history that fits
-     * [MAX_HISTORY_BUNDLES] inline bundles goes inline; a longer one goes through Blossom when the app
-     * set a [historyBlobUploader] (its newest [MAX_HISTORY_BUNDLES] bundles), else as its newest
-     * inline bundles. Returns the events to publish in the device group; a history is forgotten once
-     * its deliveries are built, and stays owed when building it, an upload or [loadWork] failed.
+     * [MAX_HISTORY_BUNDLES] inline bundles goes inline; a longer one, or one with an event too large
+     * for any inline bundle, goes through Blossom when the app set a [historyBlobUploader] (its newest
+     * [MAX_BLOSSOM_HISTORY_BUNDLES] bundles, MDK D77), else as its newest inline bundles. The
+     * deliveries are queued in the durable outbox ([peekOutbox] / [ackOutbox]) and returned; a history
+     * is forgotten once they are queued, and stays owed when building it, an upload, [loadWork] or the
+     * outbox's room failed.
      */
     suspend fun historyDeliveries(now: Long): List<OutboundGroupEvent> =
         historySendLock.withLock {
@@ -3673,8 +4110,8 @@ class MarmotDeviceGroupManager internal constructor(
                 }
             }
 
-            lock.withLock {
-                if (workResetGeneration != gen || !ownLeafTagged()) return@withLock emptyList()
+            withOutboxNotifyLock {
+                if (workResetGeneration != gen || !ownLeafTagged()) return@withOutboxNotifyLock emptyList()
                 val out = ArrayList<OutboundGroupEvent>()
                 var mutated = false
                 for (item in prepared) {
@@ -3694,6 +4131,9 @@ class MarmotDeviceGroupManager internal constructor(
                             }
                         }
                     if (built == null) continue
+                    // Owed until a relay took it: the deliveries go into the durable outbox in the same
+                    // step that forgets the history, and a history the outbox has no room for stays owed.
+                    if (!queueLocked(built, "the history of ${item.owed.chat.take(8)}")) continue
                     if (owedHistories.remove(item.owed)) mutated = true
                     out.addAll(built)
                 }
@@ -3720,8 +4160,11 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val events = historyOf(owed.chat, now)
         Log.d(TAG) { "history of ${owed.chat.take(8)} for ${owed.slot.take(8)}: ${events.size} event(s)" }
-        val inline = HistoryBundles.split(chat, events, HistoryBundles.inlineMaxPlaintext(suite))
-        if (inline.size <= MAX_HISTORY_BUNDLES || uploader == null) {
+        val inlineMax = HistoryBundles.inlineMaxPlaintext(suite)
+        val inline = HistoryBundles.split(chat, events, inlineMax)
+        // An event no inline bundle holds would be left out of an inline history: Blossom carries it (MDK D77).
+        val oversized = HistoryBundles.leftOut(chat, events, inlineMax)
+        if ((inline.size <= MAX_HISTORY_BUNDLES && !oversized) || uploader == null) {
             val builtInline =
                 inline.takeLast(MAX_HISTORY_BUNDLES).mapNotNull { plaintext ->
                     val (key, ciphertext) = HistoryBundles.encrypt(plaintext.encodeToByteArray())
@@ -3732,7 +4175,7 @@ class MarmotDeviceGroupManager internal constructor(
             return PreparedHistoryExport(owed, builtInline, historyKey, chat, suite)
         }
         val preparedBundles =
-            HistoryBundles.split(chat, events, BLOSSOM_BUNDLE_MAX_PLAINTEXT).takeLast(MAX_HISTORY_BUNDLES).map { plaintext ->
+            HistoryBundles.split(chat, events, BLOSSOM_BUNDLE_MAX_PLAINTEXT).takeLast(MAX_BLOSSOM_HISTORY_BUNDLES).map { plaintext ->
                 val (key, ciphertext) = HistoryBundles.encrypt(plaintext.encodeToByteArray())
                 PreparedBlossomBundle(key, ciphertext, HistoryDelivery.hash(ciphertext))
             }
@@ -3840,6 +4283,9 @@ class MarmotDeviceGroupManager internal constructor(
                         keptDeliveries.mapNotNull { kept ->
                             if (roster.device(kept.delivery.from) == null || nostrIdOf(kept.delivery.chat) == null || kept.ciphertext != null) {
                                 null
+                            } else if ((blobRetries[kept.content]?.second ?: 0L) > now) {
+                                // A blob whose fetch failed waits out its backoff (MDK retries a failed fetch later, not every pass).
+                                null
                             } else {
                                 BlobFetchTarget(kept.content, kept.delivery.blossom.orEmpty(), kept.hash)
                             }
@@ -3851,11 +4297,18 @@ class MarmotDeviceGroupManager internal constructor(
             val fetched = HashMap<String, ByteArray>()
             for (target in targets) {
                 val bytes = fetchBlob(target.blossom, target.hash)
-                if (bytes != null) fetched[target.content] = bytes
+                if (bytes != null) {
+                    fetched[target.content] = bytes
+                } else if (historyBlobFetcher != null) {
+                    val failures = (blobRetries[target.content]?.first ?: 0) + 1
+                    blobRetries[target.content] = failures to now + blobRetryDelay(failures)
+                }
             }
 
             lock.withLock {
                 if (workResetGeneration != gen) return@withLock
+                fetched.keys.forEach { blobRetries.remove(it) }
+                blobRetries.keys.retainAll(keptDeliveries.mapTo(HashSet()) { it.content })
                 if (fetched.isNotEmpty()) {
                     for (kept in keptDeliveries) {
                         if (kept.ciphertext == null) kept.ciphertext = fetched[kept.content]
@@ -3905,6 +4358,12 @@ class MarmotDeviceGroupManager internal constructor(
         }
         saveKept(removed = removed)
     }
+
+    /**
+     * Per kept Blossom delivery (by its content): the fetches that failed in a row and when the next
+     * may run. In memory: a restart tries each once more at once.
+     */
+    private val blobRetries = HashMap<String, Pair<Int, Long>>()
 
     private suspend fun fetchBlob(
         servers: List<String>,
@@ -4442,6 +4901,21 @@ class MarmotDeviceGroupManager internal constructor(
         /** How long a new device waits for its link's Welcome after its Confirm. */
         const val LINK_WAIT_SECS = 600L
 
+        /**
+         * How long a device holds its first KeyPackage in a suite after its own device-group leaf
+         * starts advertising it, so the Commit reaches siblings first (MDK `SECONDARY_ADVERTISEMENT_DWELL_SECS`).
+         */
+        const val SECONDARY_ADVERTISEMENT_DWELL_SECS = 15 * 60L
+
+        /**
+         * How long after approving a link this device retries its Add and republishes its Welcome: the
+         * new device's Welcome wait less a minute for the Welcome to reach it (MDK `LINK_RETRY_SECS`).
+         */
+        const val LINK_RETRY_SECS = LINK_WAIT_SECS - 60
+
+        /** How often a link's Welcome no relay took is published again (MDK `WELCOME_REDELIVER_SECS`). */
+        const val WELCOME_REDELIVER_SECS = 5L
+
         /** How long the approver waits for the new device's first Commit after `linked_at`. */
         const val FIRST_COMMIT_DEADLINE_SECS = 3600L
 
@@ -4453,6 +4927,13 @@ class MarmotDeviceGroupManager internal constructor(
         private const val MAX_ANSWERED = 512
 
         const val BROADCAST_INTERVAL_SECS = 24 * 3600L
+
+        /**
+         * A broadcast is owed again once the device group's tip moved this many epochs past the last
+         * one's: the app-message window, past which a sibling may have missed it (MDK
+         * `V1_APP_MESSAGE_PAST_EPOCH_LIMIT`).
+         */
+        const val BROADCAST_TIP_WINDOW = 5L
         const val REQUEST_ANSWER_INTERVAL_SECS = 3600L
 
         /** A sibling Welcome is due again once its target ran this long after a relay accepted its carrier. */
@@ -4502,8 +4983,11 @@ class MarmotDeviceGroupManager internal constructor(
         /** Version 1 inventory senders use at most a seven-day report lifetime. */
         const val INVENTORY_LIFETIME_SECS = 7 * 24 * 3600L
 
-        /** A device sends at most this many deliveries for one history: its newest bundles. */
+        /** A device sends at most this many inline deliveries for one history: its newest bundles (MDK `MAX_INLINE_BUNDLES`). */
         const val MAX_HISTORY_BUNDLES = 8
+
+        /** A device sends at most this many Blossom deliveries for one history: its newest bundles (MDK `MAX_BLOSSOM_BUNDLES`). */
+        const val MAX_BLOSSOM_HISTORY_BUNDLES = 16
 
         /** Deliveries a device keeps while it waits for their chat or blob. */
         const val MAX_KEPT_DELIVERIES = 256
@@ -4516,6 +5000,13 @@ class MarmotDeviceGroupManager internal constructor(
 
         /** Imported attachment keys kept; the oldest go first. */
         const val MAX_ATTACHMENT_KEYS = 8192
+
+        /** The first wait after a failed history blob fetch; it doubles with each failure up to [BLOB_RETRY_MAX_SECS]. */
+        const val BLOB_RETRY_FIRST_SECS = 60L
+        const val BLOB_RETRY_MAX_SECS = 3600L
+
+        /** The wait before the next fetch of a blob whose fetch failed [failures] times in a row. */
+        fun blobRetryDelay(failures: Int): Long = (BLOB_RETRY_FIRST_SECS shl (failures - 1).coerceIn(0, 6)).coerceAtMost(BLOB_RETRY_MAX_SECS)
 
         /** The longest bundle's ciphertext: 8 MiB and its 16-byte tag. */
         const val MAX_BUNDLE_CIPHERTEXT = HistoryBundles.MAX_BYTES + 16

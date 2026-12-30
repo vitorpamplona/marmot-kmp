@@ -593,6 +593,8 @@ class DeviceGroupChatsTest {
 
             // A's leaf in the old chat predates its tag, so the chat does not read A as a device yet,
             // but a same-account Add of B still goes through; C applies it.
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val adds = a.groups.addNewDeviceToChats(b.slot(), now)
             assertEquals(1, adds.size)
             c.manager.ingest(

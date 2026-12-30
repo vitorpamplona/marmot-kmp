@@ -457,6 +457,8 @@ class DeviceGroupTimingTest {
             assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(assertNotNull(a.groups.applyStaged(founding).welcome).giftWrapEvent))
             a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Adds (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
 
             val first = a.groups.pacedAddNewDeviceToChats(b.slot(), now)
             assertEquals(1, first.size)

@@ -263,6 +263,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             adds = a.groups.addNewDeviceToChats(b.slot(), now)
             assertEquals(1, adds.size)
             c.manager.ingest(
@@ -505,6 +507,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             val deliveries = a.groups.historyDeliveries(now)
@@ -773,6 +777,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             val deliveries = a.groups.historyDeliveries(now)
@@ -835,6 +841,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             val deliveries = a.groups.historyDeliveries(now)
@@ -953,6 +961,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             b.ingest(a.groups.historyDeliveries(now))
@@ -1005,6 +1015,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             b.ingest(a.groups.historyDeliveries(now))
@@ -1058,6 +1070,8 @@ class DeviceGroupHistoryTest {
 
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
             c.manager.ingest(add.result.event!!.signedEvent)
             b.ingest(a.groups.historyDeliveries(now))
@@ -1195,6 +1209,8 @@ class DeviceGroupHistoryTest {
             a.manager.buildTextMessage(chat, "hi from A")
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             a.groups.addNewDeviceToChats(b.slot(), now)
 
             for (table in listOf("messages", "epochs", "expiries")) {
@@ -1249,6 +1265,8 @@ class DeviceGroupHistoryTest {
             }
             link(a, b)
             a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val adds = a.groups.addNewDeviceToChats(b.slot(), now)
             val deliveries = a.groups.historyDeliveries(now)
             assertEquals(3, deliveries.size)
