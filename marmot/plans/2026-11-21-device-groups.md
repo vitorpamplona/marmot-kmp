@@ -346,3 +346,35 @@ retries, SelfRemove auto-commits) and not taken here.
   of a carrier, 0 for none. Records written before hold the first carrier's build time and read as an
   acceptance then, which repairs as the old code did; a reader of the old meaning takes 0 as "long ago",
   which only repairs sooner.
+
+## Membership pass: chat membership against MDK 0.24.0 (2026-12-30)
+
+Closes the chat-membership differences found against MDK 0.24.0 and White Noise (`linked_device_chats.rs`,
+`sibling_chat_gaps.rs`, `private_key_packages.rs`, cgka-engine `private_key_packages.rs`,
+`account_devices_activation.rs`). Tests: `DeviceGroupMembershipTest`, `DeviceGroupMembershipRecordTest`,
+`DeviceGroupMessagesTest.aVersion4SiblingWelcomeIsMdksBytes`.
+
+| Gap | Now |
+|---|---|
+| Already holds the sibling | **done**: a chat holds a sibling when an own-account leaf's tag reads as its slot, or its signature key is the roster entry's `tag_signature_key` or that of a private KeyPackage held from it (MDK `stock_signature_keys`). `addSiblingToChat`, gap filling, post-link Adds and the inventory all ask `leavesOfDevice`. Not covered by its own test: this client's chat leaves never share the tag key, so the case needs an MDK-made leaf. |
+| Inventory `link` | **done**: the inventory names the KeyPackageRef the pairing confirmed (kept in the membership record at `approve`), not the entry's latest announcement. `inventoriesDue(now)` builds the pages, a new revision when the chats change, the same one again after 1 h, doubling to 24 h, durable across restarts. Amethyst's memory-only `inventorySent` goes. |
+| Sibling Welcome v4 | **done**: parse and send `SiblingWelcomeV4`, byte for byte MDK's (version 4, the v3 fields with "nothing forwarded" allowed, then `RatchetTreeReferenceV1`). A founding Add whose tree went by reference sends each sibling a v4 with only its own Welcome secrets (`WelcomeInspection.splitPerRecipient`); joining fetches the tree through `MarmotManager.joinSiblingWelcome(welcome, bundle, ratchetTree)`. A repair past `available_until` is not resent. Private KeyPackages now advertise the tree-reference marker when this client fetches trees. |
+| Private KeyPackage requests | **done**: `keyPackageRequestsDue(now)` asks each linked sibling per tracked suite when no usable stock is held (or fewer than the chats waiting on it), at most hourly per (sibling, suite) (`RETRY_SECS`, persisted); gap filling and post-link Adds that lack stock register their chat as waiting. The issuer counts only what it handed over since the sibling's latest answered request, and nothing minted before a capability change. Amethyst's unconditional request after a sibling Add goes. |
+| Post-link Add pacing | **done**, on top of the timing pass's `pacedAddNewDeviceToChats`: only by the approver (`linked_by`), for 7 days after the link was made, chats in the order the front end passes (its chat list), never into a chat with this device's own Commit queued or settling, and never where another linked device holds a live gap-fill claim. In gap filling, other siblings defer to the approver while it is active (150 min) and the link is under 7 days; a never-used Add leaf whose KeyPackage expired is retired once its sibling has been active for an hour after (mdk#3042), one Add or removal a pass. |
+| Sibling's own SelfRemove | **done**: an own-account leaf that left a chat by its own SelfRemove is recorded per (chat, slot); no automatic Add brings that sibling back until it is in the chat again. |
+| Link checks before answering | **done**: `linkRefusal(suite, keyPackage, slot)` also refuses (`cannot_link`) a full roster, this device's own slot, a slot already listed, one rejected `not_me`/`removed` in the roster or this device's records, and a KeyPackage that fails the device group's requirements. |
+| Retag spread | **done**: `retagOwnLeaves(now)` gives each chat needing a retag its own random 0-15 min due time and retags one a call. |
+| `0x800d` activation | **done**: `accountDevicesActivationsDue(now)` turns the requirement on in a chat this device administers and could, after a random 0-15 min, one a call (memory only, as MDK). No banner. |
+| Sibling Welcome into a chat still held | **done**: held in the membership record and joined once this device's copy is gone; dropped when its KeyPackage is used or expires or its sender leaves the roster. No end-to-end test yet. |
+
+**Persisted format added this pass:** `DeviceGroupMembership` version 1
+(`features/deviceGroup/DeviceGroupMembership.kt`, `MarmotDeviceGroupConfig.membershipStore`, in memory by
+default; Amethyst writes the blob `device_group_membership`, encrypted like the others). A separate record so
+`DeviceGroupTrust` keeps its own versions. `uint8 version = 1; LinkV1 links<V>; InventoryV1 inventories<V>;
+RequestV1 requests_sent<V>; RequestV1 requests_answered<V>; SelfRemovedV1 self_removed<V>; StashedV1 stashed<V>`,
+`LinkV1 = opaque slot[32]; opaque key_package_ref<V>; uint64 made_at`, `InventoryV1 = opaque slot[32]; opaque
+link<V>; uint64 revision; opaque digest[32]; uint64 sent_at; uint64 interval`, `RequestV1 = opaque slot[32];
+uint16 ciphersuite; uint64 at`, `SelfRemovedV1 = opaque mls_group_id<V>; opaque slot[32]`, `StashedV1 = opaque
+from_slot[32]; opaque nostr_group_id<V>; opaque key_package_ref<V>; uint64 not_after; opaque content<V>` (the
+kind 461 content as received). Frozen in `version1sLayoutIsFrozen`. Memory only, as MDK: gap-fill claims,
+cooldowns, stock waits, retag and activation due times, unused-Add observations.
