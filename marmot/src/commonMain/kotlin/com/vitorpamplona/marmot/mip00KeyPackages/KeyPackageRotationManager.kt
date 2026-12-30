@@ -567,6 +567,18 @@ class KeyPackageRotationManager(
         signer: NostrSigner,
         dTagSlot: String = KeyPackageUtils.PRIMARY_SLOT,
         ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
+    ): KeyPackageBundle = generateCurrentProfileKeyPackage(signer, dTagSlot, ciphersuite, untagged = false)
+
+    /**
+     * [generateCurrentProfileKeyPackage], and with [untagged] its leaf carries none of
+     * [leafComponents] (a device tag): the KeyPackage a new device links with (`device-group.md`
+     * "Joining").
+     */
+    suspend fun generateCurrentProfileKeyPackage(
+        signer: NostrSigner,
+        dTagSlot: String,
+        ciphersuite: MlsCiphersuite,
+        untagged: Boolean,
     ): KeyPackageBundle {
         // `nostr-welcome-wrap-key-v1.md` "Key generation and independence": a fresh random X-Wing
         // keypair for this KeyPackage alone, unrelated to the account key and the MLS keys.
@@ -574,7 +586,7 @@ class KeyPackageRotationManager(
         val pq = pqKeyPair?.invoke()
         val bundle =
             CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey, supportedCiphersuites, pq) { key ->
-                leafComponents?.invoke(key).orEmpty()
+                if (untagged) emptyList() else leafComponents?.invoke(key).orEmpty()
             }
         mutex.withLock {
             installIntoSlotUnlocked(dTagSlot, bundle)
