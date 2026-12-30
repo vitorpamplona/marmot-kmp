@@ -45,12 +45,16 @@ data class PrivateKeyPackages(
     /** Sibling Welcomes this device sent, kept to repair a lost delivery (`Resending a published sibling Welcome`). */
     val repairs: List<Repair> = emptyList(),
 ) {
-    /** One sent sibling Welcome: its exact content, its chat, and when its carrier last went out. */
+    /** One sent sibling Welcome: its exact content, its chat, and when a relay last accepted one of its carriers. */
     data class Repair(
         val toSlot: HexKey,
         val chat: HexKey,
         val ref: HexKey,
         val notAfter: Long,
+        /**
+         * When a relay last accepted a carrier of this Welcome, by this device's clock; 0 while none
+         * has. Records from before 3.10 hold when the first carrier was built, read the same way.
+         */
         val publishedAt: Long,
         val content: String,
     )
@@ -213,7 +217,33 @@ class MarmotDeviceGroupConfig(
      * so they survive crashes before the host persists or publishes them. Encrypt at rest.
      */
     val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+    /**
+     * The sender claims of the device group's recent epochs ([DeviceGroupEpochClaims]), so an app
+     * event of an older epoch still reads its sender after a restart. Encrypt at rest.
+     */
+    val epochClaimsStore: DeviceGroupEpochClaimsStore = InMemoryDeviceGroupEpochClaimsStore(),
+    /**
+     * What this device keeps about adding siblings to chats and being added ([DeviceGroupMembership]):
+     * confirmed link refs, sent inventories, request times, sibling SelfRemoves, held sibling Welcomes.
+     * Encrypt at rest.
+     */
+    val membershipStore: DeviceGroupMembershipStore = InMemoryDeviceGroupMembershipStore(),
 ) {
+    /** The shape before [membershipStore], kept so code compiled against it still links. */
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+        outboxStore: DeviceGroupOutboxStore,
+        epochClaimsStore: DeviceGroupEpochClaimsStore,
+    ) : this(trustStore, privateKeyPackageStore, relays, accountSyncStore, relayProvider, client, platform, workStore, outboxStore, epochClaimsStore, InMemoryDeviceGroupMembershipStore())
+
     private var _onOutboxUpdated: (() -> Unit)? = null
 
     /**
@@ -232,7 +262,7 @@ class MarmotDeviceGroupConfig(
     val onOutboxUpdated: (() -> Unit)?
         get() = _onOutboxUpdated
 
-    /** Returns a copy of this config with [onOutboxUpdated] set, preserving the 9-parameter constructor ABI. */
+    /** Returns a copy of this config with [onOutboxUpdated] set. */
     fun withOnOutboxUpdated(onOutboxUpdated: (() -> Unit)?): MarmotDeviceGroupConfig =
         MarmotDeviceGroupConfig(
             trustStore = trustStore,
@@ -244,7 +274,22 @@ class MarmotDeviceGroupConfig(
             platform = platform,
             workStore = workStore,
             outboxStore = outboxStore,
+            epochClaimsStore = epochClaimsStore,
+            membershipStore = membershipStore,
         ).also { it._onOutboxUpdated = onOutboxUpdated }
+
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+        outboxStore: DeviceGroupOutboxStore,
+    ) : this(trustStore, privateKeyPackageStore, relays, accountSyncStore, relayProvider, client, platform, workStore, outboxStore, InMemoryDeviceGroupEpochClaimsStore())
 
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(

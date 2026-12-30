@@ -75,7 +75,7 @@ Ordered by dependency. Every row is library work unless the Where column says ap
 | 1.9 | New device: join only the link's Welcome (group, signer leaf key, KeyPackage, `0x800e`), first Commit sets `tag_signature_key` and tags its leaf. | "Joining", "Matching leaves to devices" | **done** (lib, in-process): `joinLinkWelcome` (link's group id, signer leaf key, KeyPackage, `0x800e`, 600 s wait) and `stageFirstCommit` (tag key + tagged UpdatePath leaf) | lib |
 | 1.10 | Slot announcements: announce `announced_key_package` in the roster before every publish; do not publish unannounced. | "Slot announcements" | **done** as API: `announcementNeeded` / `stageAnnouncement`. The app calls them before publishing a KeyPackage; publishing is not gated inside the library yet | lib (`KeyPackageRotationManager` gate) |
 | 1.11 | Private KeyPackages: issue (tagged, not last-resort, stock 5→10, cap ≥300), request (459) / hand-off (460) codecs and rules, consume only through a sibling Welcome. | "Private KeyPackages"; MDK `cgka-engine/src/private_key_packages.rs`, `marmot-app/src/client/private_key_packages.rs` | **done**: issue (tagged, not last-resort, stock 5→10, cap 300), 459 answered once per event id, 460 accepted only whole and tagged as the sender's, used refs kept to `not_after`; `PrivateKeyPackageStore` v1 | lib. **New persisted format** (issued and held private KeyPackages with their owners). |
-| 1.12 | Sibling Welcome (461) v1/v2/v3: codec, send after the Add is canonical, receive checks (trusted group, `to`, `from` in roster, sender tag, KeyPackage issued to `from`), repair after heartbeat. v3 forwarded `inviter`/`confirmed`. | "Sibling Welcomes" (#512) | **done**: v3 (confirmed copy, no generation: this client keeps none) sent after the Add; received only from a tagged roster device for a KeyPackage issued to it, joining with that bundle. Forwarded `inviter`/`confirmed` are read but not presented (Amethyst has no pending-invitation state). Repair (resend after heartbeat) not done | lib |
+| 1.12 | Sibling Welcome (461) v1/v2/v3: codec, send after the Add is canonical, receive checks (trusted group, `to`, `from` in roster, sender tag, KeyPackage issued to `from`), repair after heartbeat. v3 forwarded `inviter`/`confirmed`. | "Sibling Welcomes" (#512) | **done**: v3 (confirmed copy, no generation: this client keeps none) sent after the Add; received only from a tagged roster device for a KeyPackage issued to it, joining with that bundle. Forwarded `inviter`/`confirmed` are sent from and applied to the pending-invitation record ("Eighth pass"). Repair (resend after heartbeat) not done | lib |
 | 1.13 | Adding the new device to chats (approver) and filling a missing chat (gap-fill claim 458: canonical JSON, 600 s, lowest slot wins), creating a chat with siblings' private KeyPackages, never with own published ones. | "Adding the new device to chats", "Filling a missing chat", "Creating a chat" | **done**: `createChat` includes siblings' private KeyPackages (never published own ones: `addMemberInvites` refuses own-account invites in device-group mode), `addNewDeviceToChats` (approver), `fillMissingChats` (claim first, lowest live claimant adds) | lib |
 | 1.14 | Heartbeats (457 `{"v":1}`, hourly, tagged leaf only), last activity. | "Heartbeats"; MDK `device_heartbeats.rs` | **done**: `heartbeatDue`/`heartbeatSent`, counted only from a tagged leaf, last activity per roster entry. Inactive marking (30/90 days) not done | lib |
 | 1.15 | Post-link chat inventory (477): tokens, pages of 128, revision. Optional. | "Post-link chat inventory" (#511) | **done**: approver `chatInventory`, new device `remainingExpectedChats` | lib; app shows "N chats left" |
@@ -127,6 +127,10 @@ verbs (thin over the library), and keeping the device group out of `marmotGroupL
   opaque bundle<V>` (mls-kmp `KeyPackageBundleCodec`, private keys), `HeldV1 = opaque from_slot[32];
   opaque ref<V>; uint64 not_before; uint64 not_after; opaque key_package_mls_message<V>`,
   `RefV1 = opaque ref<V>; uint64 not_after`. Holds private keys: encrypt at rest.
+- `MarmotInvitationState` v1 (`client/MarmotInvitations.kt`): `uint8 version = 1; Entry entries<V>`, entries in
+  group-id order, `Entry = opaque nostr_group_id<V>; OptionalBytes32 inviter; OptionalBytes32 welcome_id;
+  uint64 received_at; uint8 state (0 pending, 1 accepted); uint8 accepted_on_other_device`. Frozen by
+  `MarmotInvitationsTest.version1BytesAreFrozen`. Names who invited the account where: encrypt at rest.
 - Kept in memory only, by design or for now: the founding device's material between its Confirm and
   the founding Add (a restart abandons that link), live gap-fill claims (the spec allows forgetting
   them), and the post-link inventory pages (a lost inventory only hides progress).
@@ -208,10 +212,10 @@ advertise unless told otherwise) is unchanged; only callers that pass
 | Gap | Now | Where |
 |---|---|---|
 | Device-group Commits outside the publish gate and convergence | **done**. Every device-group Commit is published by `MarmotManager.commitAndPublish` (publish-before-apply, obligations) and inbound ones go through `MarmotManager.ingest` like any group's, so a fork settles by the same branch selection. MDK does the same: the device group runs through the one CGKA engine and is only hidden from the host (`marmot-app/src/client/device_group.rs` `host_may_see_group` ~L197), and a roster update is `privileged` because it is admin-required (`cgka-engine/src/commit_class.rs` `priority` ~L61-70, `convergence.rs` `tip_priority_str` ~L149), which `MarmotCommitClass` already scores. The device group is tracked, subscribed and gated like a chat (`MarmotManager.adoptCreatedDeviceGroup`/`adoptJoinedDeviceGroup`); its founding Add uses the empty-obligation exception; the new device's Welcome goes as a kind 444 to the account itself and `ingest` routes a Welcome naming the link's KeyPackage to `joinLinkWelcome`. `deviceGroups.refresh()` runs after every ingested group event. Test: `aForkedDeviceGroupSettlesOnOneBranchOnBothDevices`. | lib |
-| App events from older epochs | **done**: sender claims are recorded per epoch (last 16) and an app event of an older epoch whose secrets the device still holds reads its sender from them; heartbeats stay current-epoch only, as the spec says. Duplicates are dropped by `processGroupEvent` as for chats. Claims are memory only: after a restart, events older than the first epoch seen since are dropped. Test: `anOlderEpochsDeviceGroupMessageStillReadsItsSender`. | lib |
-| Account sync (473/475/476) | **done for small state**: `InvitationGeneration` (spec vector), the 475/476 codecs, merge rules for `read`/`pin`/`mute`/`archive`/`invite`, `AccountSyncStore` v1. Generations are recorded at every join and founding (post-founding context), inherited through version-2 sibling Welcomes, never derived from a sibling Add; a founder holds an implicit accept. `recordLeave` records a decline before the user's Leave; a winning decline for a copy's generation makes its siblings leave and holds automatic sibling Adds. Broadcast on start (with a request), daily, and once an hour in answer. **Not done**: resending items of a withdrawn update (MAY send everything again; a daily broadcast covers it), history (473: keys, bundles, deliveries via Blossom) and backups (recovery key, archives, pointer). This client has no pending-invitation state, so accepts are only retained and forwarded. Tests: `AccountSyncTest`, `aDeclineOnOneDeviceTakesTheOtherOutOfThatInvitation`, `settingsAndReadPositionsReachTheSiblingAndARequestGetsABroadcast`. | lib; app owns read/pin/mute/archive values |
-| Sibling Welcome repair | **done**: sent bodies retained to the private KeyPackage's `not_after` (`PrivateKeyPackages.repairs`), resent in a fresh carrier once the target's last activity is 600 s past the carrier, unless the chat tree shows its leaf past `key_package`. Simplification: the carrier time is when it was built, not when a relay first accepted it. Test: `aLostSiblingWelcomeIsSentAgainAfterTheTargetRuns`. | lib |
-| Inactive marking | **done, simplified**: 30 days without activity (or since `linked_at`) marks `inactive`, 90 removes (no decision, no slot deletion), own entry back to `active` after a heartbeat. The spec's "caught up" clocks (paused while behind, reset after a 24 h gap) are not modelled. | lib |
+| App events from older epochs | **done**: sender claims are recorded per epoch (last 16) and an app event of an older epoch whose secrets the device still holds reads its sender from them; heartbeats stay current-epoch only, as the spec says. Duplicates are dropped by `processGroupEvent` as for chats. Claims persist since the timing pass (`DeviceGroupEpochClaims`, below). Test: `anOlderEpochsDeviceGroupMessageStillReadsItsSender`. | lib |
+| Account sync (473/475/476) | **done for small state**: `InvitationGeneration` (spec vector), the 475/476 codecs, merge rules for `read`/`pin`/`mute`/`archive`/`invite`, `AccountSyncStore` v1. Generations are recorded at every join and founding (post-founding context), inherited through version-2 sibling Welcomes, never derived from a sibling Add; a founder holds an implicit accept. `recordLeave` records a decline before the user's Leave; a winning decline for a copy's generation makes its siblings leave and holds automatic sibling Adds. Broadcast on start (with a request), daily, and once an hour in answer. **Not done**: resending items of a withdrawn update (MAY send everything again; a daily broadcast covers it), history (473: keys, bundles, deliveries via Blossom) and backups (recovery key, archives, pointer). Accepts are now user decisions on a pending invitation ("Eighth pass"). Tests: `AccountSyncTest`, `aDeclineOnOneDeviceTakesTheOtherOutOfThatInvitation`, `settingsAndReadPositionsReachTheSiblingAndARequestGetsABroadcast`. | lib; app owns read/pin/mute/archive values |
+| Sibling Welcome repair | **done**: sent bodies retained to the private KeyPackage's `not_after` (`PrivateKeyPackages.repairs`), resent in a fresh carrier once the target's last activity is 600 s past the carrier, unless the chat tree shows its leaf past `key_package`. Since the timing pass the time is when a relay accepted the carrier (below). Test: `aLostSiblingWelcomeIsSentAgainAfterTheTargetRuns`. | lib |
+| Inactive marking | **done**: the spec's "caught up" clocks since the timing pass (below). | lib |
 | Re-tagging old leaves | **done**: `retagOwnLeaves` self-updates each chat whose own leaf reads untagged; the app spreads the calls out. Test: `oldLeavesAreRetaggedAndQuietSiblingsGoInactiveThenOut`. | lib |
 | Moves between device groups | **not done (big)**: a second pending link while trusting a group, Made with its atomic trust switch, carrying `not_me`/`removed` records, `moved` status and the old siblings' cleanup, old-group work isolation. Until then a device that trusts a group refuses to pair as a new device; the user resets (`resetLocalCopy`) and links fresh. | lib |
 
@@ -226,7 +230,7 @@ advertise unless told otherwise) is unchanged; only callers that pass
 ## Ready for default-on?
 
 Not yet, but close. What is left is bounded and listed above: moves, history deliveries and backups,
-the "caught up" inactivity clocks, persisted per-epoch claims, and the withdrawn-update resend. None of
+and the withdrawn-update resend (the inactivity clocks and per-epoch claims are done, timing pass). None of
 it is needed for interop with White Noise's linking, chats, sibling adds and invitation decisions, so
 the switch can go on for real users once Amethyst wires the checklist in the report and a live test
 with `wn` passes; a default-on release should wait for history deliveries (a newly linked device
@@ -312,7 +316,118 @@ approver still accepts any key, as the spec allows.
   replaced<V>` (runs of 16-byte `rename_id`s), `KeyV1 = opaque chat<V>; opaque ciphertext_sha256[32]; opaque
   file_key[32]`. Holds bundle and attachment keys: encrypt at rest.
 
-## Eighth pass: backups (2026-12-30, branch `agent/mdgap-backups`)
+## Timing pass: caught-up clocks, persisted claims, acceptance-timed repair, MDK 0.24.0 jitter (2026-12-30)
+
+Closes the three timing simplifications left by the fourth pass, against `device-group.md` and MDK 0.24.0
+(`17ed8861`), and adopts the device-group jitter of MDK #4459 (`4a9236c0`).
+
+| Gap | Now |
+|---|---|
+| Inactivity clocks | **done**, as "Marking and removing inactive devices" and MDK `device_inactivity.rs` keep them. `stageInactivity(now, fetched)`: the front end says whether it fetched every event of the device group its relays hold (Amethyst: a connected relay answered the device group's subscription with EOSE since it last connected); the library adds that the group is `Stable`. Only caught-up passes count: a gap of more than 24 h between two, or a clock that went back, restarts every sibling's clock at the second. A sibling's clock also restarts when this device first finds its entry (per slot and `linked_at`), when it reads a heartbeat that moves the sibling's last activity later (at the read, not the heartbeat's time), and when it sees the sibling clear its own mark; it runs from the latest of those, last activity and the last restart. Mark at 30 days (not `leaving`/`moved`, not a slot whose removal this device decided), remove at 90 while still `inactive` with "keep while inactive" off (no decision kept), clear its own mark once it sent a heartbeat no earlier than the last restart. A mark is noted as seen when staged, so a mark a fork drops reads as a clear and postpones the next (MDK does the same). `stageInactivity(now)` is `fetched = true`. Not done: MDK's "parked remainder" restart (history the retention floor overtook unproved): this client has no coverage ledger, so it cannot tell, and a device that gives up fetching never says so. Tests: `DeviceGroupTimingTest` (`aGapOfMoreThanADayBetweenCaughtUpPassesRestartsEveryClock`, `passesThatAreNotCaughtUpCountNothingAndAClockThatWentBackRestarts`, `aHeartbeatRestartsItsSendersClockWhenItIsRead`, `aDeviceClearsItsOwnMarkOnceItHasSentAHeartbeatSinceItsClocksRestarted`, …); `oldLeavesAreRetaggedAndQuietSiblingsGoInactiveThenOut` now runs daily passes. |
+| Per-epoch sender claims | **persisted** in a new `DeviceGroupEpochClaimsStore` (`MarmotDeviceGroupConfig.epochClaimsStore`, in memory by default; Amethyst writes the blob `device_group_epoch_claims`, encrypted like the others). Saved when an epoch's claims are new, loaded at `start` for the trusted group only, cleared on a move, reset or removal. A separate small record, not `DeviceGroupWork`, which can hold 8 MiB of kept deliveries and would be rewritten every epoch. Test: `anOlderEpochsMessageStillReadsItsSenderAfterARestart` (failed before: 0 of 10 hand-offs read). |
+| Sibling Welcome repair timing | **done**: `Repair.published_at` is when a relay last accepted a carrier, reported by the front end through `onDeviceGroupEventPublished(eventId, accepted, at)` (Amethyst's `publishAll` reports every device-group publish). A new Welcome records 0; a carrier no relay accepted records nothing, so a Welcome with 0 is still owed and goes again at once; no new carrier while an earlier one has no outcome (in memory; one with none after `CARRIER_OUTCOME_SECS`, 1 h, ended unaccepted, which also covers a restart). Tests: `aRepairIsTimedFromWhenARelayAcceptedTheCarrier`, `aCarrierNoRelayAcceptedLeavesTheInitialDeliveryOwed`. |
+| Heartbeats | **done**: 61 to 75 min apart (an hour plus 1-15 min jitter sampled per heartbeat sent, in memory as MDK does); due at once when the clock went back. Tracked per device group: `lastHeartbeatGroup` names the group the last one went to, so after a move the destination gets one at once ("has sent none there"); `heartbeatSent(heartbeat, at)` counts it only for the group it went to (the old `heartbeatSent(at)` counts it for the group trusted now). Tests: `heartbeatsGoOutSixtyOneToSeventyFiveMinutesApart`, `aHeartbeatSentInAnotherDeviceGroupIsNoneSentHere`. MDK's `APPROVER_ACTIVE_SECS` (150 min) has no counterpart here: this client does not hold gap fills for an active approver. |
+| Linked-device chat Adds | **done**: `pacedAddNewDeviceToChats` makes at most one Add per call, then a 2-10 s cooldown (`nextLinkedChatAddAt`), and a chat whose Add threw waits 60 s while the others go on. Amethyst's tick uses it and its timer comes back at the cooldown (`MarmotDevices.nextTickDelayMs`). `addNewDeviceToChats` (all at once) stays. Test: `aNewDeviceIsAddedToOneChatPerPassWithACooldown`. |
+| Sign-in monitoring | **app**: Amethyst's first check waits 5-45 s after start, then every 15 min plus 0-2 min (MDK checks every 6 h plus 0-30 min, with live-KeyPackage nudges this client does not have, so the shorter period stays). |
+| Post-Welcome KeyPackage replacement | **app**: Amethyst replaces a KeyPackage a Welcome consumed 5-25 s after the join (`publishMarmotKeyPackagesAfterWelcome`), joins inside the window sharing one; in memory, as MDK keeps it. |
+
+Other MDK #4459 jitter is outside device groups (push announces and repairs, ReInit offers, recovery
+retries, SelfRemove auto-commits) and not taken here.
+
+**Persisted formats added or changed this pass:**
+
+- `DeviceGroupTrust` **version 3**: version 2's fields (the move block always present), then `ClockV3
+  sibling_clocks<V>; optional<InactivityClockV3> inactivity_clock; optional<opaque<V>> last_heartbeat_group`,
+  `ClockV3 = opaque slot[32]; uint64 linked_at; uint64 first_seen_at; uint64 clock_from (0 = none); uint8
+  marked_inactive`, `InactivityClockV3 = uint64 caught_up_at; uint64 restarted_at`. Written only when one of
+  those is set, else as version 2 or 1 as before; versions 1 and 2 still decode (no clocks: the first
+  caught-up pass starts them, as MDK's migration does). The caught-up time is written at most every 10
+  minutes when nothing else changed. Frozen in `theTrustRecordsClocksKeepTheirLayout`.
+- `DeviceGroupEpochClaims` version 1 (`features/deviceGroup/DeviceGroupEpochClaims.kt`): `uint8 version = 1;
+  opaque nostr_group_id<V>; EpochV1 epochs<V>`, `EpochV1 = uint64 epoch; ClaimV1 claims<V>`, `ClaimV1 = uint32
+  leaf_index; opaque slot[32]`. Frozen in `theEpochClaimsRecordKeepsItsLayout`.
+- `PrivateKeyPackages` v1: layout unchanged; `RepairV1.published_at` now means the latest relay acceptance
+  of a carrier, 0 for none. Records written before hold the first carrier's build time and read as an
+  acceptance then, which repairs as the old code did; a reader of the old meaning takes 0 as "long ago",
+  which only repairs sooner.
+
+## Eighth pass: pending invitations (2026-12-30)
+
+Before this, Amethyst joined every Welcome and showed the chat as an ordinary one; the account-sync `invite` items
+were merged and a decline made siblings leave, but an accept had no user action behind it and v3 forwarded fields were
+read and dropped. Now the chat is still joined natively on arrival (spec: "a pending invitation means a client-local
+request for confirmation of an already natively joined copy"), and the user is asked about it, as in White Noise.
+
+- **Model** (`client/MarmotInvitations.kt`): `MarmotInvitation` (group, inviter, Welcome id, received at, `PENDING` or
+  `ACCEPTED`, `acceptedOnOtherDevice`), `MarmotInvitationState` v1 codec, `MarmotInvitationStore` (one blob) with
+  `InMemoryMarmotInvitationStore`, and an internal book that reads the store once and never overwrites it before a good
+  read. A chat with no record is confirmed: founded here, joined before this record existed, or from a Welcome this
+  account wrote itself.
+- **MarmotManager**: `invitationStore`, `invitationHeldPending` (local policy, e.g. a blocked inviter, keeps a copy
+  asking; it never filters replication), `invitations: StateFlow`, `restoreInvitations` (also run by `restoreAll`),
+  `invitation`, `pendingInvitations`, `acceptInvitation(now)` (returns the device-group updates to publish),
+  `acknowledgeInvitation`. Declining is leaving: `recordLeave` then `leave`, unchanged. `forgetGroup` drops the record,
+  `resetAllState` clears them.
+- **Who invited**: the identity of the leaf that signed the Welcome's GroupInfo, captured by a delegating
+  `MlsGroupPolicy` in `MlsGroupManager.processWelcome(onWelcomeAuthor)` and carried as `WelcomeResult.Joined.welcomeAuthor`
+  (a kind 442 rumor's author is ephemeral, so the rumor pubkey is no answer there).
+- **Admission** (`noteInvitation`): pending unless the copy's generation already holds the account's accept, or (copy
+  with no generation) a sibling forwarded `confirmed`; local policy overrides both. A held decline has already taken
+  the copy out, so it gets no record. `acceptedOnOtherDevice` only when there is an inviter: a chat the account founded
+  on a sibling is no invitation to tell about.
+- **Decisions**: `MarmotDeviceGroupManager.recordAccept` takes one version above the held one (none for a copy with no
+  generation or an accept already held). A winning accept from a sibling (`onSmallStateUpdate`, and the start-up
+  reconcile) resolves only a pending copy of exactly that generation.
+- **Sibling Adds** (`siblingWelcomes`): forward the copy's `inviter`, and `confirmed` only for a copy with no generation
+  that is not pending; a confirmed copy with a generation but no decision takes the founder's implicit accept first; the
+  held decision goes out in an update ahead of the Welcomes, so a sibling installs settled instead of asking. (The
+  spec's stronger rule, wait until the last broadcast was made for that sibling, is approximated by that ordering.)
+- **Receiving forwarded fields** (`onSiblingWelcome`): the inviter is kept only when it is a valid x-only key of
+  another account (`AccountIdentityProofV3.isValidAccountKey`).
+- **Accounts without device groups** are gated too: White Noise (MDK `pending_confirmation`) asks for every Welcome on
+  every account, and the spec's pending state is client-local, not a device-group feature. Their accepts are recorded
+  against the copy's generation anyway and go out with the first broadcast once a device group is trusted.
+- **Not done**: the library does not refuse sends to a pending chat (the apps replace the composer; MDK refuses in its
+  capability layer); notifications and unread counts are the app's; no MDK cross-vector for the stored record (it is
+  local state).
+- Tests: `MarmotInvitationsTest` (frozen v1 bytes, round trip, a failed read never overwritten),
+  `DeviceGroupChatsTest.anInviteWaitsForTheUserAndAnAcceptOnOneDeviceSettlesTheOther`,
+  `aSiblingAddForwardsTheInviterAndTheDecision`, `withoutADeviceGroupAnInviteStillAsksAndAFoundedChatDoesNot`, and
+  assertions added to the decline and founded-chat tests.
+
+## Membership pass: chat membership against MDK 0.24.0 (2026-12-30)
+
+Closes the chat-membership differences found against MDK 0.24.0 and White Noise (`linked_device_chats.rs`,
+`sibling_chat_gaps.rs`, `private_key_packages.rs`, cgka-engine `private_key_packages.rs`,
+`account_devices_activation.rs`). Tests: `DeviceGroupMembershipTest`, `DeviceGroupMembershipRecordTest`,
+`DeviceGroupMessagesTest.aVersion4SiblingWelcomeIsMdksBytes`.
+
+| Gap | Now |
+|---|---|
+| Already holds the sibling | **done**: a chat holds a sibling when an own-account leaf's tag reads as its slot, or its signature key is the roster entry's `tag_signature_key` or that of a private KeyPackage held from it (MDK `stock_signature_keys`). `addSiblingToChat`, gap filling, post-link Adds and the inventory all ask `leavesOfDevice`. Not covered by its own test: this client's chat leaves never share the tag key, so the case needs an MDK-made leaf. |
+| Inventory `link` | **done**: the inventory names the KeyPackageRef the pairing confirmed (kept in the membership record at `approve`), not the entry's latest announcement. `inventoriesDue(now)` builds the pages, a new revision when the chats change, the same one again after 1 h, doubling to 24 h, durable across restarts. Amethyst's memory-only `inventorySent` goes. |
+| Sibling Welcome v4 | **done**: parse and send `SiblingWelcomeV4`, byte for byte MDK's (version 4, the v3 fields with "nothing forwarded" allowed, then `RatchetTreeReferenceV1`). A founding Add whose tree went by reference sends each sibling a v4 with only its own Welcome secrets (`WelcomeInspection.splitPerRecipient`); joining fetches the tree through `MarmotManager.joinSiblingWelcome(welcome, bundle, ratchetTree)`. A repair past `available_until` is not resent. Private KeyPackages now advertise the tree-reference marker when this client fetches trees. |
+| Private KeyPackage requests | **done**: `keyPackageRequestsDue(now)` asks each linked sibling per tracked suite when no usable stock is held (or fewer than the chats waiting on it), at most hourly per (sibling, suite) (`RETRY_SECS`, persisted); gap filling and post-link Adds that lack stock register their chat as waiting. The issuer counts only what it handed over since the sibling's latest answered request, and nothing minted before a capability change. Amethyst's unconditional request after a sibling Add goes. |
+| Post-link Add pacing | **done**, on top of the timing pass's `pacedAddNewDeviceToChats`: only by the approver (`linked_by`), for 7 days after the link was made, chats in the order the front end passes (its chat list), never into a chat with this device's own Commit queued or settling, and never where another linked device holds a live gap-fill claim. In gap filling, other siblings defer to the approver while it is active (150 min) and the link is under 7 days; a never-used Add leaf whose KeyPackage expired is retired once its sibling has been active for an hour after (mdk#3042), one Add or removal a pass. |
+| Sibling's own SelfRemove | **done**: an own-account leaf that left a chat by its own SelfRemove is recorded per (chat, slot); no automatic Add brings that sibling back until it is in the chat again. |
+| Link checks before answering | **done**: `linkRefusal(suite, keyPackage, slot)` also refuses (`cannot_link`) a full roster, this device's own slot, a slot already listed, one rejected `not_me`/`removed` in the roster or this device's records, and a KeyPackage that fails the device group's requirements. |
+| Retag spread | **done**: `retagOwnLeaves(now)` gives each chat needing a retag its own random 0-15 min due time and retags one a call. |
+| `0x800d` activation | **done**: `accountDevicesActivationsDue(now)` turns the requirement on in a chat this device administers and could, after a random 0-15 min, one a call (memory only, as MDK). No banner. |
+| Sibling Welcome into a chat still held | **done**: held in the membership record and joined once this device's copy is gone; dropped when its KeyPackage is used or expires or its sender leaves the roster. No end-to-end test yet. |
+
+**Persisted format added this pass:** `DeviceGroupMembership` version 1
+(`features/deviceGroup/DeviceGroupMembership.kt`, `MarmotDeviceGroupConfig.membershipStore`, in memory by
+default; Amethyst writes the blob `device_group_membership`, encrypted like the others). A separate record so
+`DeviceGroupTrust` keeps its own versions. `uint8 version = 1; LinkV1 links<V>; InventoryV1 inventories<V>;
+RequestV1 requests_sent<V>; RequestV1 requests_answered<V>; SelfRemovedV1 self_removed<V>; StashedV1 stashed<V>`,
+`LinkV1 = opaque slot[32]; opaque key_package_ref<V>; uint64 made_at`, `InventoryV1 = opaque slot[32]; opaque
+link<V>; uint64 revision; opaque digest[32]; uint64 sent_at; uint64 interval`, `RequestV1 = opaque slot[32];
+uint16 ciphersuite; uint64 at`, `SelfRemovedV1 = opaque mls_group_id<V>; opaque slot[32]`, `StashedV1 = opaque
+from_slot[32]; opaque nostr_group_id<V>; opaque key_package_ref<V>; uint64 not_after; opaque content<V>` (the
+kind 461 content as received). Frozen in `version1sLayoutIsFrozen`. Memory only, as MDK: gap-fill claims,
+cooldowns, stock waits, retag and activation due times, unused-Add observations.
+
+## Backups pass: recovery key, archives and the pointer (2026-12-30, branch `agent/mdgap-backups`)
 
 `features/account-sync.md` "Backups", `transports/nostr.md` "Backup pointer" and the account entry of
 `app-components/device-roster-v1.md`, in `features/accountSync/`:
@@ -322,7 +437,7 @@ approver still accepts any key, as the spec allows.
 | Recovery keys | **done** (`RecoveryKeys.kt`): v2 (24 BIP-39 words, HKDF-SHA384, X-Wing through mls-kmp suite `0x0020`'s `deriveHpkeKeyPair`, the 1223-byte tagged public key) and v1 (12 words, HKDF-SHA256, DHKEM X25519, raw key; read and restored, never made). Sealing is `EncryptWithLabel("Marmot Backup", BackupKeyContextV1)`. Words, entropy and private halves are never stored or logged; `RecoveryKeyPair.wipe`. |
 | Archives | **done** (`BackupArchives.kt`): archive, blob, small-state, index and pointer keys; the head, index and pointer JSON with the canonical writer and the strict reader (duplicate members, sizes, the 16-entry and 57,344-byte caps); bundles sealed with the per-blob key and checked against their locator, chat and range on open; retention (newest two, unread heads, the last holder of an older unexpired stretch). |
 | Writer and restore | **done** (`MarmotBackups.kt`, `BackupLedger.kt`): the writer steps in order (pointer fetch, uploads, pointer, condemned blobs, still-the-writer check, publish newer than the fetched one), deletes one hour after condemning with backoff for up to seven days and never of a blob a listed backup still names, takeover when the writer is gone or leaving or after seven quiet days (pointer fetched at most daily), a kept key on a device that trusts no device group. Restore opens every listed backup the words open, imports bundles only into chats this device is a member of (`BackupHost.importBundle` checks again under the manager's lock), reports partial restores. |
-| Nostr pointer | **done** (`NostrBackupPointerTransport.kt`): kind 30078 with one `d` tag on the account's write relays; complete only when a relay sent EOSE; the standing event is the newest, then the lowest id. |
+| Nostr pointer | **done** (`NostrBackupPointerTransport.kt`): kind 30078 with exactly one `d` tag on the account's write relays (the reader ignores other tags a signer adds; Amethyst signs it without its client tag); complete only when a relay sent EOSE; the standing event is the newest, then the lowest id. |
 | Device group | **done**: `MarmotDeviceGroupManager.accountEntry`, `stageAccountEntry` (compare-and-set through `SetAccount`), `backupChats`, `importBackupBundle`; `DeviceGroupBackupHost` adapts it. |
 | Vectors | the spec's v1/v2 key, archive key, index, address and pointer-key vectors (`BackupVectorsTest`); frozen ledger bytes (`BackupArchiveTest`). End to end with real MLS: `DeviceGroupHistoryTest.aDeviceThatMissedTheHistoryRestoresItFromTheAccountsBackup`. |
 
@@ -345,3 +460,6 @@ secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in
 - No archive produced by MDK has been opened here: only the spec's key and codec vectors are imported. A
   cross-implementation archive vector from `mdk-vector-gen` is the next interop step.
 - The UI hint that a backup may hold history this device has not seen (before a restore) is not shown.
+- What the archive carries is the spec's: chat bundles and the `read`, `pin`, `mute` and `archive` items. Invitation
+  decisions (`MarmotInvitationState`) are excluded by the spec, and `DeviceGroupTrust`, `DeviceGroupEpochClaims` and
+  `DeviceGroupMembership` are this device's own records, not account state a backup restores.

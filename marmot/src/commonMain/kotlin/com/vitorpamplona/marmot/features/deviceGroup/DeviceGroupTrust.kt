@@ -36,9 +36,13 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * Persisted format (API): [encode] / [decode], in the Marmot binary profile; the layout is written
  * out in `plans/2026-11-21-device-groups.md`. Version 1 is the record without a move; version 2 adds,
  * after version 1's fields, the move in progress ([move]), the group it left ([movedFrom]) and the
- * rejections it carries ([carriedRejections]). A record with none of those is still written as
- * version 1, so a library that reads only version 1 keeps reading it. It holds tag signing seeds, so a
- * store MUST encrypt it at rest.
+ * rejections it carries ([carriedRejections]). Version 3 adds, after version 2's fields, the
+ * inactivity clocks (`device-group.md` "Marking and removing inactive devices"): one per sibling entry
+ * ([siblingClocks]) and this device's own ([inactivityClock]), and the device group the last heartbeat
+ * went to ([lastHeartbeatGroup]). A record is written at the lowest
+ * version that holds it: with no clocks as version 2, and with no move fields either as version 1, so
+ * a library that reads only an older version keeps reading it. It holds tag signing seeds, so a store
+ * MUST encrypt it at rest.
  */
 data class DeviceGroupTrust(
     /** This device's KeyPackage publication slot. */
@@ -79,6 +83,20 @@ data class DeviceGroupTrust(
     val movedFrom: MovedFrom? = null,
     /** `What it brings`: the old roster's `not_me` and `removed` records, still to import into the new one. */
     val carriedRejections: List<CarriedRejection> = emptyList(),
+    /**
+     * Each sibling entry's inactivity clock (slot and `linked_at`): when this device first found it in
+     * its roster, when its clock last restarted for it alone, and whether the roster held it
+     * `inactive` at the last caught-up look. Kept for the entries the roster lists.
+     */
+    val siblingClocks: List<SiblingClock> = emptyList(),
+    /** This device's own inactivity clock: its last caught-up pass and when every sibling's clock last restarted. Null before the first caught-up pass. */
+    val inactivityClock: InactivityClock? = null,
+    /**
+     * The Nostr group id of the device group [lastHeartbeatSent] went to (`Heartbeats`: a device sends
+     * one when it "has sent none there"). Null in records from before version 3, whose heartbeat went
+     * to the group trusted then.
+     */
+    val lastHeartbeatGroup: HexKey? = null,
 ) {
     val trustsDeviceGroup: Boolean get() = trustedGroupId != null
 
@@ -114,6 +132,30 @@ data class DeviceGroupTrust(
         val lastActivity: Long,
     )
 
+    /**
+     * One sibling entry's inactivity clock. [clockFrom] is when this device last restarted it for this
+     * sibling alone (it counted a heartbeat that moved its last activity later, or saw the sibling clear
+     * its own mark), 0 before either; the clock runs from the latest of [firstSeenAt], the sibling's last
+     * activity, [clockFrom] and [InactivityClock.restartedAt].
+     */
+    data class SiblingClock(
+        val slot: HexKey,
+        val linkedAt: Long,
+        val firstSeenAt: Long,
+        val clockFrom: Long = 0,
+        val markedInactive: Boolean = false,
+    )
+
+    /**
+     * This device's inactivity clock: [caughtUpAt] its last pass that found it caught up, [restartedAt]
+     * when it last restarted every sibling's clock (a gap of more than 24 hours between two caught-up
+     * passes, or a clock that went back).
+     */
+    data class InactivityClock(
+        val caughtUpAt: Long,
+        val restartedAt: Long,
+    )
+
     /** The destination of a move: its group ids, this device's tag signing seed there (secret), and the link's KeyPackageRef. */
     data class Move(
         val groupId: HexKey,
@@ -138,9 +180,17 @@ data class DeviceGroupTrust(
 
     private val hasMoveFields: Boolean get() = move != null || movedFrom != null || carriedRejections.isNotEmpty()
 
+    private val hasClocks: Boolean get() = siblingClocks.isNotEmpty() || inactivityClock != null || lastHeartbeatGroup != null
+
     fun encode(): ByteArray {
         val w = TlsWriter()
-        w.putUint8(if (hasMoveFields) VERSION else VERSION_1)
+        w.putUint8(
+            when {
+                hasClocks -> VERSION
+                hasMoveFields -> VERSION_2
+                else -> VERSION_1
+            },
+        )
         w.putBytes(ownSlot.hexToByteArray())
         putOptionalVar(w, trustedGroupId)
         putOptionalVar(w, trustedNostrGroupId)
@@ -186,7 +236,7 @@ data class DeviceGroupTrust(
             w.putOpaqueVarInt(TlsWriter().also { a -> firstCheckSlots.forEach { a.putBytes(it.hexToByteArray()) } }.toByteArray())
         }
         putSlotTimes(w, ownRejections)
-        if (hasMoveFields) {
+        if (hasMoveFields || hasClocks) {
             if (move == null) {
                 w.putUint8(0)
             } else {
@@ -212,12 +262,37 @@ data class DeviceGroupTrust(
                     }.toByteArray(),
             )
         }
+        if (hasClocks) {
+            w.putOpaqueVarInt(
+                TlsWriter()
+                    .also { a ->
+                        siblingClocks.forEach {
+                            a.putBytes(it.slot.hexToByteArray())
+                            a.putUint64(it.linkedAt)
+                            a.putUint64(it.firstSeenAt)
+                            a.putUint64(it.clockFrom)
+                            a.putUint8(if (it.markedInactive) 1 else 0)
+                        }
+                    }.toByteArray(),
+            )
+            if (inactivityClock == null) {
+                w.putUint8(0)
+            } else {
+                w.putUint8(1)
+                w.putUint64(inactivityClock.caughtUpAt)
+                w.putUint64(inactivityClock.restartedAt)
+            }
+            putOptionalVar(w, lastHeartbeatGroup)
+        }
         return w.toByteArray()
     }
 
     companion object {
-        /** The newest layout: version 1 and the move fields. */
-        const val VERSION = 2
+        /** The newest layout: version 2 and the inactivity clocks. */
+        const val VERSION = 3
+
+        /** Version 1 and the move fields, still written when there are no clocks. */
+        const val VERSION_2 = 2
 
         /** The layout without a move, still written when there is none. */
         const val VERSION_1 = 1
@@ -266,7 +341,7 @@ data class DeviceGroupTrust(
         fun decode(bytes: ByteArray): DeviceGroupTrust {
             val r = TlsReader(bytes)
             val version = r.readUint8()
-            require(version == VERSION_1 || version == VERSION) { "unknown device-group trust version" }
+            require(version == VERSION_1 || version == VERSION_2 || version == VERSION) { "unknown device-group trust version" }
             val ownSlot = r.readBytes(32).toHexKey()
             val group = readOptionalVar(r)
             val nostr = readOptionalVar(r)
@@ -329,7 +404,7 @@ data class DeviceGroupTrust(
             var move: Move? = null
             var movedFrom: MovedFrom? = null
             val carried = ArrayList<CarriedRejection>()
-            if (version == VERSION) {
+            if (version >= VERSION_2) {
                 move =
                     when (r.readUint8()) {
                         0 -> null
@@ -345,8 +420,34 @@ data class DeviceGroupTrust(
                 val cr = TlsReader(r.readOpaqueVarInt())
                 while (cr.hasRemaining) carried.add(CarriedRejection(cr.readBytes(32).toHexKey(), cr.readUint8(), cr.readUint64(), readOptionalVar(cr)))
             }
+            val clocks = ArrayList<SiblingClock>()
+            var inactivityClock: InactivityClock? = null
+            var heartbeatGroup: HexKey? = null
+            if (version >= VERSION) {
+                val cl = TlsReader(r.readOpaqueVarInt())
+                while (cl.hasRemaining) {
+                    val slot = cl.readBytes(32).toHexKey()
+                    val linkedAt = cl.readUint64()
+                    val firstSeen = cl.readUint64()
+                    val from = cl.readUint64()
+                    val marked =
+                        when (cl.readUint8()) {
+                            0 -> false
+                            1 -> true
+                            else -> throw IllegalArgumentException("invalid flag")
+                        }
+                    clocks.add(SiblingClock(slot, linkedAt, firstSeen, from, marked))
+                }
+                inactivityClock =
+                    when (r.readUint8()) {
+                        0 -> null
+                        1 -> InactivityClock(r.readUint64(), r.readUint64())
+                        else -> throw IllegalArgumentException("invalid presence byte")
+                    }
+                heartbeatGroup = readOptionalVar(r)
+            }
             require(!r.hasRemaining) { "device-group trust has trailing bytes" }
-            return DeviceGroupTrust(ownSlot, group, nostr, seed, pending, linkedRef, unlinked, approvals, decisions, lastHeartbeat, activity, removed, first, rejections, move, movedFrom, carried)
+            return DeviceGroupTrust(ownSlot, group, nostr, seed, pending, linkedRef, unlinked, approvals, decisions, lastHeartbeat, activity, removed, first, rejections, move, movedFrom, carried, clocks, inactivityClock, heartbeatGroup)
         }
     }
 }
