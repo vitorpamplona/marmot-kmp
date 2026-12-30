@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.features.accountSync
 
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.fastForEach
 import com.vitorpamplona.quartz.nip01Core.crypto.verify
 import com.vitorpamplona.quartz.nip01Core.relay.client.INostrClient
 import com.vitorpamplona.quartz.nip01Core.relay.client.accessories.fetchAllWithHooks
@@ -77,11 +78,25 @@ class NostrBackupPointerTransport(
             createdAt: Long,
         ) = AppSpecificDataEvent.build(address, content, createdAt)
 
+        /**
+         * The account's kind 30078 with exactly one `d` tag, naming [address]. Other tags are ignored: a
+         * signer may add its own (Amethyst's adds `client`).
+         */
         fun isPointer(
             event: Event,
             account: HexKey,
             address: HexKey,
-        ): Boolean = event.kind == AppSpecificDataEvent.KIND && event.pubKey == account && event.tags.size == 1 && event.tags[0].size >= 2 && event.tags[0][0] == "d" && event.tags[0][1] == address
+        ): Boolean {
+            if (event.kind != AppSpecificDataEvent.KIND || event.pubKey != account) return false
+            var dTag: Array<String>? = null
+            event.tags.fastForEach { tag ->
+                if (tag.isNotEmpty() && tag[0] == "d") {
+                    if (dTag != null) return false
+                    dTag = tag
+                }
+            }
+            return dTag.let { it != null && it.size >= 2 && it[1] == address }
+        }
 
         /** NIP-01's order for replaceable events: the largest `created_at`, then the lowest id. */
         fun standing(events: List<Event>): Event? = events.minWithOrNull(compareByDescending<Event> { it.createdAt }.thenBy { it.id })
