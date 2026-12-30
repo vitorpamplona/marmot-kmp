@@ -263,10 +263,25 @@ object HistoryBundles {
         chat: HexKey,
         events: List<HistoryEvent>,
         maxBytes: Int = INLINE_MAX_PLAINTEXT,
-    ): List<String> {
+    ): List<String> = splitBundles(chat, events, maxBytes).map { it.plaintext }
+
+    /** One bundle [split] built: its plaintext, its stretch and the events it carries. */
+    class Built(
+        val plaintext: String,
+        val from: HistoryPosition,
+        val to: HistoryPosition,
+        val events: List<HistoryEvent>,
+    )
+
+    /** [split], keeping each bundle's stretch and events (a backup's index lists them). */
+    fun splitBundles(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): List<Built> {
         val sorted = events.filter { it.epoch <= MAX_NUMBER && it.event.createdAt in 0..MAX_NUMBER && (it.retention ?: 0) in 0..MAX_NUMBER }.sortedBy { it.position }
         val items = sorted.map { itemJson(it).toString().encodeToByteArray().size }
-        val out = ArrayList<String>()
+        val out = ArrayList<Built>()
         var current = ArrayList<HistoryEvent>()
         var currentBytes = 0
         var start: HistoryPosition? = null
@@ -287,7 +302,7 @@ object HistoryBundles {
         fun flush() {
             if (current.isEmpty()) return
             val from = start ?: current.first().position
-            out.add(encode(chat, from, current.last().position, current))
+            out.add(Built(encode(chat, from, current.last().position, current), from, current.last().position, current))
             start = current.last().position
             current = ArrayList()
             currentBytes = 0
@@ -399,7 +414,7 @@ object HistoryBundles {
     }
 
     /** Whether any object in [text] repeats a member name (the parser would keep only one). */
-    private fun hasDuplicateMembers(text: String): Boolean {
+    internal fun hasDuplicateMembers(text: String): Boolean {
         val stack = ArrayList<MutableSet<String>?>()
         var i = 0
         var expectKey = false
@@ -464,6 +479,12 @@ object HistoryBundles {
         val key = RandomInstance.bytes(32)
         return key to ChaCha20Poly1305.encrypt(plaintext, AAD, NONCE, key)
     }
+
+    /** The bundle's ciphertext under [key] (a backup's blob key `n` in place of a fresh one). */
+    fun encryptWith(
+        plaintext: ByteArray,
+        key: ByteArray,
+    ): ByteArray = ChaCha20Poly1305.encrypt(plaintext, AAD, NONCE, key)
 
     fun decrypt(
         ciphertext: ByteArray,
