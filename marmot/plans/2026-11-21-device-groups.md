@@ -427,6 +427,36 @@ from_slot[32]; opaque nostr_group_id<V>; opaque key_package_ref<V>; uint64 not_a
 kind 461 content as received). Frozen in `version1sLayoutIsFrozen`. Memory only, as MDK: gap-fill claims,
 cooldowns, stock waits, retag and activation due times, unused-Add observations.
 
+## Lifecycle pass: unlinked devices, removal, sign-out, slot deletion, rejections, links (2026-12-30)
+
+Brings the device lifecycle in line with `device-group.md` ("Removing a device", "Signing out", "Answers",
+"Joining") and MDK 0.24.0. The library is in `MarmotDeviceGroupManager` (a section of its own above the
+companion) and the new `DeviceGroupLifecycle.kt`; Amethyst's `MarmotDevices` drives it on every tick.
+Tests: `DeviceGroupLifecycleTest` (marmot-kmp) and the lifecycle cases of Amethyst's `MarmotDevicesTest`.
+
+| Gap | Now |
+|---|---|
+| An unlinked device kept acting for the account | **done**: `MarmotManager.isUnlinkedDevice()` gates every send, Commit, leave and KeyPackage (`MarmotDeviceUnlinkedException`); a Welcome is refused (`WelcomeResult.Error(UNLINKED_WELCOME)`); rotation, stale replacement and suite KeyPackages return nothing; the outbox stays shut; `recordLink`/`joinLinkWelcome` refuse, so it links again only as a new sign-in. Amethyst's KeyPackage upkeep and `AccountMarmotActions` publish nothing while unlinked, and the link flow refuses to start. Unlinking also clears the epoch claims (`discard`). |
+| Removal decisions not kept or driven again | **done**: decisions stay in the trust record (no layout change); `eligibleSiblings` leaves a slot with a decision out of sibling Adds; `stageRemovalRedrive(now)` removes it again while the roster still lists it, or records `removed` alone (no key) while the decision is under 30 days old, a tag key is kept and no state held the record before. |
+| Only the decider removed a gone device from chats, once | **done**: `removeGoneDevicesFromChats` runs on every device on every pass. It finds the device's leaves by a `RemovedSlot` claim or by a tag that verifies under a key kept for a slot the roster no longer lists (`DeviceGroupLifecycle.keptKeys`: up to 4 keys per slot for 30 days, touched daily while in use), skipping chats that are not `Stable`. |
+| Sign-out only set `leaving` | **done**: `stageSignOut` needs another active device (`hasActiveSibling`); `signOutRoute()` says whether siblings remove it, it leaves on its own, or it is unlinked; `chatsLeftToSiblings()` lists the chats a sibling can take it out of. Amethyst's `MarmotDevices.signOut()` publishes `leaving`, waits up to 30 s for a relay, leaves every other chat itself (all of them if no relay confirmed), and deletes its own slots; a removal while signing out does not mark it unlinked. Siblings remove a `leaving` device after 0-30 s jitter (`LEAVING_JITTER_SECS`). `amy logoff` and the app's sign-out call it (90 s budget). It still runs only for a linked device. |
+| Slot deletion of a removed device incomplete | **done**: `removedSlotDeletionsDue(now)` builds a NIP-09 deletion for the primary slot and every derived suite slot (`KeyPackageSlots.deriveSuiteSlotHex`), stamped `MAX_FUTURE_SKEW_SECONDS` ahead; it is due for every `removed` record and every `leaving` sibling until `removedSlotDeleted(slot, now)` records a relay's acceptance (`DeviceGroupLifecycle.withdrawnSlots`), and again after a dropped removal. |
+| A "not me" rejection committed once | **done**: `stageRejectionRedrive()` commits it again whenever the roster lacks it; `create` keeps `ownRejections`. |
+| New-device link | **done**: the link KeyPackage carries no device tag (`generateLinkKeyPackageEvent`, `untagged`); a Cancel after a restart ends the pending link (Amethyst `endPendingLink`); a second confirmed link replaces the first, as the spec says, now logged; an unlinked device cannot link again on its old slot. |
+| Renames | **partly**: a rename waits while the device group cannot take a Commit (`DeviceGroupBusyException`, Amethyst's `renameDevice` returns false). MDK's recover-first is covered by the existing `stageEditRecovery`, so nothing was added. |
+
+Not done: kept keys are observed on refresh and tick, not at every roster state in between, so a device
+listed and removed between two passes leaves no key (its `RemovedSlot` claims still find it).
+
+**Persisted formats added this pass:**
+
+- `DeviceGroupLifecycle` version 1 (`features/deviceGroup/DeviceGroupLifecycle.kt`, `DeviceGroupLifecycleStore`,
+  in memory by default; Amethyst writes the blob `device_group_lifecycle`, encrypted like the others): `uint8
+  version = 1; KeptKeyV1 kept<V>; SlotTimeV1 withdrawn<V>`, `KeptKeyV1 = opaque slot[32]; opaque key<V>; uint64
+  last_seen; uint8 held_as_removed`, `SlotTimeV1 = opaque slot[32]; uint64 at`. Reset on a move, a reset or a
+  removal. Frozen in `theLifecycleRecordRoundTripsAndKeepsItsLayout`. `DeviceGroupTrust` is unchanged (still
+  version 3).
+
 ## Backups pass: recovery key, archives and the pointer (2026-12-30, branch `agent/mdgap-backups`)
 
 `features/account-sync.md` "Backups", `transports/nostr.md` "Backup pointer" and the account entry of
@@ -462,4 +492,9 @@ secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in
 - The UI hint that a backup may hold history this device has not seen (before a restore) is not shown.
 - What the archive carries is the spec's: chat bundles and the `read`, `pin`, `mute` and `archive` items. Invitation
   decisions (`MarmotInvitationState`) are excluded by the spec, and `DeviceGroupTrust`, `DeviceGroupEpochClaims` and
-  `DeviceGroupMembership` are this device's own records, not account state a backup restores.
+  `DeviceGroupMembership` are this device's own records, not account state a backup restores; so are
+  `DeviceGroupLifecycle` and the `MarmotReInitStore` state. Archives hold no secrets beyond the bundles, so no erased
+  `resumption_psk_secret` enters one (`account-sync.md` "Continuity across ReInit").
+- ReInit: a backup holds only active chats, and restore imports only into chats this device is a member of, so the
+  history of a `Reinitialized` predecessor (`old_group_id`) is neither written nor restored. The spec allows (MAY)
+  restoring it beside `new_group_id` through the retained `ReInitInfo`; not done.
