@@ -729,7 +729,7 @@ class MarmotInboundProcessor(
         )
     }
 
-    private sealed class ReferencedTree {
+    internal sealed class ReferencedTree {
         object Inline : ReferencedTree()
 
         class Fetched(
@@ -747,7 +747,7 @@ class MarmotInboundProcessor(
      * GroupInfo carries no tree and holds only this KeyPackage's secrets, then bytes of the declared size
      * and hash that decrypt under the `tree_key` a non-consuming inspection derives.
      */
-    private suspend fun referencedRatchetTree(
+    internal suspend fun referencedRatchetTree(
         reference: RatchetTreeReference?,
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,

@@ -24,9 +24,11 @@ import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.mip02Welcome.WelcomeGiftWrap.wrapForRecipient
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
+import com.vitorpamplona.quartz.marmot.mip02Welcome.tags.WelcomeRelaysTag
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
@@ -109,6 +111,47 @@ object WelcomeGiftWrap {
             event = sealEvent,
             recipientPubKey = recipientPubKey,
         )
+    }
+
+    /** The kind 444 tag naming an unpublished ReInit KeyPackage by its `KeyPackageRef`. */
+    const val KEY_PACKAGE_REF_TAG = "i"
+
+    /**
+     * A legacy kind 444 Welcome into a ReInit successor (`features/group-reinit.md`, "Delivery"):
+     * the target is an unpublished kind 463 offer, so the rumor names its `KeyPackageRef` in an `i`
+     * tag (lowercase hex), never an `e` tag, beside the group's relays. Sealed and wrapped as
+     * [wrapForRecipient] does.
+     */
+    suspend fun wrapReInitForRecipient(
+        welcomeBase64: String,
+        keyPackageRef: ByteArray,
+        relays: List<NormalizedRelayUrl>,
+        recipientPubKey: HexKey,
+        signer: NostrSigner,
+        createdAt: Long = TimeUtils.now(),
+    ): GiftWrapEvent {
+        val welcomeRumor: WelcomeEvent =
+            RumorAssembler.assembleRumor(
+                pubKey = signer.pubKey,
+                createdAt = createdAt,
+                kind = WelcomeEvent.KIND,
+                tags = arrayOf(arrayOf(KEY_PACKAGE_REF_TAG, keyPackageRef.toHexKey()), WelcomeRelaysTag.assemble(relays)),
+                content = welcomeBase64,
+            )
+        val sealEvent =
+            SealEvent.create(
+                rumor = Rumor.create(welcomeRumor),
+                encryptTo = recipientPubKey,
+                signer = signer.withoutClientTag(),
+            )
+        return GiftWrapEvent.create(event = sealEvent, recipientPubKey = recipientPubKey)
+    }
+
+    /** The `KeyPackageRef` a kind 444's `i` tag names, null when it carries none or several. */
+    fun reInitKeyPackageRef(welcome: Event): HexKey? {
+        val tags = welcome.tags.filter { it.isNotEmpty() && it[0] == KEY_PACKAGE_REF_TAG }
+        val value = tags.singleOrNull()?.getOrNull(1) ?: return null
+        return value.takeIf { v -> v.isNotEmpty() && v.length % 2 == 0 && v.all { it in '0'..'9' || it in 'a'..'f' } }
     }
 
     /**

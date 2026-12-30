@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.GroupLifecycleV1
+import com.vitorpamplona.marmot.appComponents.GroupReInitV1
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
@@ -943,7 +944,19 @@ class MlsGroupManager(
         if (!group.currentGroupState().isCurrentProfile) return emptySet()
         val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return emptySet()
         val advertised = leafSupportedComponents(mine)
-        return supportedComponents.filterNot { it in advertised }.toSet()
+        return CurrentProfileGroupFactory.withReInitAdvertisement(supportedComponents, supportedCiphersuites).filterNot { it in advertised }.toSet()
+    }
+
+    /**
+     * Whether this device's leaf in [nostrGroupId] still carries the `0x8010` leaf proof it joined a
+     * ReInit successor with, past epoch 1: `features/group-reinit.md` "Delivery and post-join
+     * continuity" strips it on the first self-update from epoch 2 on.
+     */
+    fun ownLeafCarriesReInitProof(nostrGroupId: HexKey): Boolean {
+        val group = groups[nostrGroupId] ?: return false
+        if (group.epoch < 2) return false
+        val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return false
+        return GroupReInitV1.leafCarries(mine)
     }
 
     /**
@@ -991,13 +1004,14 @@ class MlsGroupManager(
         val mine =
             clone.members().firstOrNull { it.first == clone.leafIndex }?.second
                 ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
-        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
+        // A ReInit successor's leaf proof is for the join alone: the refreshed leaf drops it.
+        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions).without(GroupReInitV1.COMPONENT_ID)
         if (accountProofV3 != null) dictionary = dictionary.with(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3, accountProofV3)
         val carriesV3 = dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
         // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
         // withdraw support the group may require, or the downgrade check refuses it every time.
         // `0x8011` is advertised exactly when the leaf carries its entry.
-        val advertised = (leafSupportedComponents(mine) + supportedComponents).toList()
+        val advertised = (leafSupportedComponents(mine) + CurrentProfileGroupFactory.withReInitAdvertisement(supportedComponents, supportedCiphersuites)).toList()
         val refreshed =
             dictionary.with(
                 ComponentsList.APP_COMPONENTS_ID,
