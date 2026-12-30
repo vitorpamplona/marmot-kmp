@@ -31,6 +31,7 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
+import com.vitorpamplona.marmot.groups.selfRemoveLeaves
 import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
@@ -50,6 +51,7 @@ import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.Welcome
+import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -107,6 +109,8 @@ sealed class GroupEventResult {
          * reached us by a path that did not read it (a convergence replay).
          */
         val committer: HexKey? = null,
+        /** The leaves of [departedBySelfRemove], as the tree held them before the merge. */
+        val selfRemovedLeaves: List<LeafNode> = emptyList(),
     ) : GroupEventResult()
 
     /**
@@ -214,6 +218,8 @@ sealed class WelcomeResult {
     data class Joined(
         val nostrGroupId: HexKey,
         val needsKeyPackageRotation: Boolean,
+        /** The account whose leaf signed the Welcome's GroupInfo: who invited this one. Null when unknown. */
+        val welcomeAuthor: HexKey? = null,
     ) : WelcomeResult()
 
     /**
@@ -700,9 +706,10 @@ class MarmotInboundProcessor(
         // NostrGroupData extension. The h-tag hint (if any) is validated inside,
         // and a Welcome for a group we are still a live member of is refused
         // there, after decoding, whatever its tags said.
+        var welcomeAuthor: HexKey? = null
         val nostrGroupId =
             try {
-                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission) { welcomeAuthor = it }.second
             } catch (e: PeerPqKeyUnconfirmedException) {
                 val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
                 Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
@@ -726,6 +733,7 @@ class MarmotInboundProcessor(
         return WelcomeResult.Joined(
             nostrGroupId = nostrGroupId,
             needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+            welcomeAuthor = welcomeAuthor,
         )
     }
 
@@ -793,9 +801,22 @@ class MarmotInboundProcessor(
     suspend fun joinWithBundle(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+    ): WelcomeResult = joinWithBundle(welcomeBytes, bundle, null)
+
+    /** [joinWithBundle] taking the tree from [reference] when the Welcome's tree went by reference. */
+    suspend fun joinWithBundle(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        reference: RatchetTreeReference?,
     ): WelcomeResult =
         try {
-            val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
+            val ratchetTree =
+                when (val tree = referencedRatchetTree(reference, welcomeBytes, bundle)) {
+                    is ReferencedTree.Inline -> null
+                    is ReferencedTree.Fetched -> tree.bytes
+                    is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
+                }
+            val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null, ratchetTree)
             convergence.trackGroup(nostrGroupId)
             WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
         } catch (e: MarmotAlreadyMemberException) {
@@ -1212,7 +1233,9 @@ class MarmotInboundProcessor(
 
                         else -> {
                             // Read before the Commit merges: the pool is empty after.
-                            val leavers = groupManager.snapshot(groupId)?.let(::selfRemoveSenders).orEmpty()
+                            val pooled = groupManager.snapshot(groupId)
+                            val leavers = pooled?.let(::selfRemoveSenders).orEmpty()
+                            val leavingLeaves = pooled?.let(::selfRemoveLeaves).orEmpty()
                             val attributed = groupManager.decryptAndAttribute(groupId, mlsBytes)
                             val decrypted = attributed.message
                             if (decrypted.contentType == ContentType.COMMIT) {
@@ -1221,6 +1244,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     leavers,
                                     committer = attributed.senderIdentityHex,
+                                    selfRemovedLeaves = leavingLeaves,
                                 )
                             } else {
                                 GroupEventResult.Error(
@@ -1320,6 +1344,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     preState?.let(::selfRemoveSenders).orEmpty(),
                                     committer = committer,
+                                    selfRemovedLeaves = preState?.let(::selfRemoveLeaves).orEmpty(),
                                 )
                             }
                         }

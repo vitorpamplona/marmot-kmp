@@ -222,7 +222,28 @@ class MarmotDeviceGroupConfig(
      * event of an older epoch still reads its sender after a restart. Encrypt at rest.
      */
     val epochClaimsStore: DeviceGroupEpochClaimsStore = InMemoryDeviceGroupEpochClaimsStore(),
+    /**
+     * What this device keeps about adding siblings to chats and being added ([DeviceGroupMembership]):
+     * confirmed link refs, sent inventories, request times, sibling SelfRemoves, held sibling Welcomes.
+     * Encrypt at rest.
+     */
+    val membershipStore: DeviceGroupMembershipStore = InMemoryDeviceGroupMembershipStore(),
 ) {
+    /** The shape before [membershipStore], kept so code compiled against it still links. */
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+        outboxStore: DeviceGroupOutboxStore,
+        epochClaimsStore: DeviceGroupEpochClaimsStore,
+    ) : this(trustStore, privateKeyPackageStore, relays, accountSyncStore, relayProvider, client, platform, workStore, outboxStore, epochClaimsStore, InMemoryDeviceGroupMembershipStore())
+
     private var _onOutboxUpdated: (() -> Unit)? = null
 
     /**
@@ -254,6 +275,7 @@ class MarmotDeviceGroupConfig(
             workStore = workStore,
             outboxStore = outboxStore,
             epochClaimsStore = epochClaimsStore,
+            membershipStore = membershipStore,
         ).also { it._onOutboxUpdated = onOutboxUpdated }
 
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
