@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.features.deviceGroup
 
+import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
@@ -33,10 +34,18 @@ import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.client.ingest
+import com.vitorpamplona.marmot.features.accountSync.BackupBlobs
+import com.vitorpamplona.marmot.features.accountSync.BackupPointerTransport
+import com.vitorpamplona.marmot.features.accountSync.BackupRestoreOutcome
+import com.vitorpamplona.marmot.features.accountSync.BackupWriteOutcome
+import com.vitorpamplona.marmot.features.accountSync.DeviceGroupBackupHost
 import com.vitorpamplona.marmot.features.accountSync.HistoryBundles
 import com.vitorpamplona.marmot.features.accountSync.HistoryDelivery
 import com.vitorpamplona.marmot.features.accountSync.HistoryEvent
 import com.vitorpamplona.marmot.features.accountSync.HistoryKeys
+import com.vitorpamplona.marmot.features.accountSync.MarmotBackups
+import com.vitorpamplona.marmot.features.accountSync.PointerFetch
+import com.vitorpamplona.marmot.features.accountSync.RecoveryKeys
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
@@ -246,7 +255,7 @@ class DeviceGroupHistoryTest {
         lateinit var deliveries: List<OutboundGroupEvent>
 
         /** The chat with a message from each side, B linked and added, A's deliveries kept by B. */
-        suspend fun upToTheDeliveries() {
+        suspend fun upToTheDeliveries(deliver: Boolean = true) {
             a.manager.createCurrentProfileGroup(chat, relays, null)
             c.manager.ingest(
                 a.manager
@@ -277,6 +286,7 @@ class DeviceGroupHistoryTest {
             deliveries = a.groups.historyDeliveries(now)
             assertEquals(1, deliveries.size)
             assertEquals(0, a.groups.owedHistoryCount())
+            if (!deliver) return
             b.ingest(deliveries).forEach { assertIs<MarmotIngestResult.Ignored>(it) }
             assertEquals(1, b.groups.keptHistoryCount())
         }
@@ -287,6 +297,78 @@ class DeviceGroupHistoryTest {
             assertTrue(b.manager.groupManager.isMember(chat))
         }
     }
+
+    /** In-memory Blossom and relays for the backup tests. */
+    private class MemoryBackupNetwork :
+        BackupBlobs,
+        BackupPointerTransport {
+        val blobs = HashMap<String, ByteArray>()
+        val pointers = HashMap<String, Pair<String, Long>>()
+
+        override suspend fun upload(bytes: ByteArray): String {
+            blobs["https://blossom.invalid/" + sha256(bytes).toHexKey()] = bytes
+            return "https://blossom.invalid"
+        }
+
+        override suspend fun fetch(
+            url: String,
+            maxBytes: Long,
+        ) = blobs[url]
+
+        override suspend fun delete(
+            server: String,
+            sha256: String,
+        ) = blobs.remove("$server/$sha256") != null
+
+        override suspend fun fetch(address: String): PointerFetch = PointerFetch.Complete(pointers[address]?.first, pointers[address]?.second)
+
+        override suspend fun publish(
+            address: String,
+            content: String,
+            createdAt: Long,
+        ): Boolean {
+            pointers[address] = content to createdAt
+            return true
+        }
+    }
+
+    @Test
+    fun aDeviceThatMissedTheHistoryRestoresItFromTheAccountsBackup() =
+        runBlocking<Unit> {
+            val s = Scenario()
+            // B joins the chat but never sees A's deliveries: its store holds none of the earlier messages.
+            s.upToTheDeliveries(deliver = false)
+            val a = s.a
+            val b = s.b
+            s.bJoins()
+            assertEquals(emptyList(), texts(b, s.chat))
+
+            // A turns backups on: the roster's account entry gets the key and names A as writer.
+            val words = RecoveryKeys.generateWords()
+            val key = assertNotNull(RecoveryKeys.derive(words)).publicKey
+            val net = MemoryBackupNetwork()
+            val aBackups = MarmotBackups(DeviceGroupBackupHost(a.groups), net, net)
+            val current = assertNotNull(a.groups.accountEntry())
+            val entry = aBackups.entryEnabling(current, key)
+            assertEquals(a.slot(), entry.backupWriter)
+            val staged = assertNotNull(a.groups.stageAccountEntry(current, entry))
+            assertNull(a.groups.stageAccountEntry(current.copy(backupWriter = "ff".repeat(32)), entry), "compare-and-set refuses a stale read")
+            b.manager.ingest(assertNotNull(a.groups.applyStaged(staged).event).signedEvent)
+            assertEquals(entry, b.groups.accountEntry())
+
+            val written = assertIs<BackupWriteOutcome.Written>(aBackups.writeIfDue(now))
+            assertEquals(1, written.chats, "the device group is not backed up")
+            val bBackups = MarmotBackups(DeviceGroupBackupHost(b.groups), net, net)
+            assertIs<BackupWriteOutcome.NotWriter>(bBackups.writeIfDue(now))
+            val restored = assertIs<BackupRestoreOutcome.Restored>(bBackups.restore(words, now))
+            assertTrue(restored.complete)
+            assertEquals(1, restored.chatsRestored)
+            assertEquals(listOf("hello from C", "hi from A"), texts(b, s.chat))
+            // A second restore adds nothing.
+            b.groups.drainImportedHistory()
+            bBackups.restore(words, now)
+            assertTrue(b.groups.drainImportedHistory().isEmpty())
+        }
 
     @Test
     fun aNewlyLinkedDeviceGetsTheEarlierMessagesOfTheChatsItIsAddedTo() =
