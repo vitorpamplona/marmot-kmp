@@ -37,7 +37,11 @@ siblings (ReInit)". MDK: `cgka-engine/src/reinit.rs`, `marmot-app` auto upgrade.
   - a member joins from that Welcome (442 by trial decryption with its offers' wrap keys, 444 by
     the `i` tag), deferred while the predecessor has no ReInit or has not settled, then checked
     (epoch 1, the group the ReInit named, the same origin, the bijection) and auto-accepted. Lineage
-    `predecessor -> successor` is kept on both sides (`successorOf`, `predecessorOf`, `lineage`);
+    `predecessor -> successor` is kept on both sides (`successorOf`, `predecessorOf`, `lineage`,
+    and `lineageState`, a `StateFlow` a front end follows to show one conversation);
+  - the predecessor gets MDK's kind 1210 `group_reinitialized` row (`MarmotSystemType.GROUP_REINITIALIZED`,
+    `new_group_id`, `new_ciphersuite`, the committer as `actor`) when the ReInit commit applies, on
+    the committer and on every member;
   - `advance(now)` drives it all, with MDK's auto-upgrade tiers (`ReInitAutoUpgradeTiers`, both on);
   - a successor leaf drops its proof on its first refresh from epoch 2 (`refreshStaleLeaves`).
 - **Advertising**: `0x8010` is in `SUPPORTED_COMPONENTS`, and a device advertises it only while it

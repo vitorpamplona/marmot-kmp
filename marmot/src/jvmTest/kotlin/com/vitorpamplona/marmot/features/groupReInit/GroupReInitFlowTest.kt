@@ -32,6 +32,9 @@ import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.client.ingest
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemType
 import com.vitorpamplona.marmot.groups.MarmotGroupReInitializedException
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -39,6 +42,7 @@ import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.runBlocking
@@ -148,6 +152,27 @@ class GroupReInitFlowTest {
             assertTrue(bob.manager.isReInitialized(g))
             assertTrue(carol.manager.isReInitialized(g))
             assertFailsWith<MarmotGroupReInitializedException> { bob.manager.buildTextMessage(g, "still here?") }
+            // Every member's predecessor gets MDK's group_reinitialized row, attributed to Alice.
+            for (m in listOf(alice, bob, carol)) {
+                val rows =
+                    m.manager
+                        .loadStoredMessages(g)
+                        .mapNotNull { Event.fromJsonOrNull(it) }
+                        .filter { it.kind == MarmotAppEvent.KIND_SYSTEM }
+                        .mapNotNull { MarmotSystemEvent.fromAppEvent(MarmotAppEvent.fromEvent(it)) }
+                        .filter { it.systemType == MarmotSystemType.GROUP_REINITIALIZED }
+                val row = rows.single()
+                assertEquals(alice.pubKey, row.actor)
+                assertEquals(pq.id, row.newCiphersuite)
+                assertEquals(
+                    m.manager.groupManager
+                        .getGroup(g)!!
+                        .reInitPending!!
+                        .groupId
+                        .toHexKey(),
+                    row.newGroupId,
+                )
+            }
 
             // Phase 2: the successor, and one Welcome per leaf.
             val successor = assertNotNull(alice.manager.reInit.completeUpgrade(g))
@@ -173,6 +198,7 @@ class GroupReInitFlowTest {
                 assertEquals(3, group.memberCount)
                 assertEquals(successor, m.manager.reInit.successorOf(g))
                 assertEquals(g, m.manager.reInit.predecessorOf(successor))
+                assertEquals(mapOf(g to successor), m.manager.reInit.lineageState.value)
             }
             assertEquals(
                 "chat",

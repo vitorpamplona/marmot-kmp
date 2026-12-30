@@ -34,6 +34,8 @@ import com.vitorpamplona.marmot.client.MarmotIngestResult
 import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemType
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
@@ -60,6 +62,9 @@ import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
@@ -121,11 +126,25 @@ class MarmotGroupReInit internal constructor(
     /** ReInit Welcomes that arrived before their predecessor's ReInit commit, keyed by that group. */
     private val deferred = mutableMapOf<HexKey, MutableList<suspend () -> MarmotIngestResult>>()
 
-    private suspend fun state(): ReInitStoreState = loaded ?: ReInitStoreState.decode(store.load()).also { loaded = it }
+    private val lineageFlow = MutableStateFlow<Map<HexKey, HexKey>>(emptyMap())
+
+    /**
+     * Every predecessor-to-successor link this device recorded, as it changes: a front end follows
+     * it to show one conversation across a ReInit, whichever path adopted the successor (this
+     * device's own upgrade, a Welcome, a Welcome that waited for its commit). Filled by [restore].
+     */
+    val lineageState: StateFlow<Map<HexKey, HexKey>> = lineageFlow.asStateFlow()
+
+    private suspend fun state(): ReInitStoreState =
+        loaded ?: ReInitStoreState.decode(store.load()).also {
+            loaded = it
+            lineageFlow.value = it.lineage.toMap()
+        }
 
     private suspend fun save(next: ReInitStoreState) {
         store.save(next.encode())
         loaded = next
+        lineageFlow.value = next.lineage.toMap()
     }
 
     /** Reads [store] again, after the app swapped it in. */
@@ -249,7 +268,11 @@ class MarmotGroupReInit internal constructor(
                 mutex.withLock { replaceUpgrade(upgrade) }
                 throw e
             }
-        if (!publication.confirmed) mutex.withLock { replaceUpgrade(upgrade) }
+        if (!publication.confirmed) {
+            mutex.withLock { replaceUpgrade(upgrade) }
+        } else {
+            recordReInitializedRow(nostrGroupId, m.signer.pubKey)
+        }
         return publication.confirmed
     }
 
@@ -629,7 +652,12 @@ class MarmotGroupReInit internal constructor(
     }
 
     /** After a commit in [nostrGroupId]: a deferred ReInit Welcome may now apply. */
-    internal suspend fun onCommitApplied(nostrGroupId: HexKey) {
+    internal suspend fun onCommitApplied(
+        nostrGroupId: HexKey,
+        committer: HexKey? = null,
+    ) {
+        // A frozen group applies no later commit, so the one that froze it lands here once.
+        if (m.groupManager.getGroup(nostrGroupId)?.reInitPending != null && committer != null) recordReInitializedRow(nostrGroupId, committer)
         if (m.groupManager.getGroup(nostrGroupId)?.reInitPending == null || m.lifecycle(nostrGroupId) != GroupLifecycleState.STABLE) return
         val waiting = mutex.withLock { deferred.remove(nostrGroupId) } ?: return
         for (retry in waiting) {
@@ -639,6 +667,19 @@ class MarmotGroupReInit internal constructor(
     }
 
     // --- Helpers --------------------------------------------------------------------------------
+
+    /**
+     * The kind 1210 `group_reinitialized` row MDK writes in the predecessor when its ReInit commit
+     * applies, attributed to [actor] (the committer) and naming the successor's group id and suite.
+     */
+    private suspend fun recordReInitializedRow(
+        nostrGroupId: HexKey,
+        actor: HexKey,
+    ) {
+        val reinit = m.groupManager.getGroup(nostrGroupId)?.reInitPending ?: return
+        val row = MarmotSystemEvent(MarmotSystemType.GROUP_REINITIALIZED, actor = actor, newGroupId = reinit.groupId.toHexKey(), newCiphersuite = reinit.cipherSuite)
+        m.recordSystemRow(nostrGroupId, row)
+    }
 
     /** What a successor leaf advertises: this client's components with `0x8010`. */
     private fun successorComponents(): List<Int> = (m.advertisedComponents + GroupReInitV1.COMPONENT_ID).distinct()

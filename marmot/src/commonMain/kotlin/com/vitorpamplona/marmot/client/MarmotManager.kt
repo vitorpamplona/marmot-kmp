@@ -2103,6 +2103,20 @@ class MarmotManager(
         return CommitPublication(event, staged.result, obligation.obligationId, confirmed)
     }
 
+    /**
+     * Persists [row], this client's local derivation of a state change in [nostrGroupId], and
+     * surfaces it through [onSystemRowDerived], as [syncGroupSystemRows] does for a diffed one.
+     */
+    internal suspend fun recordSystemRow(
+        nostrGroupId: HexKey,
+        row: MarmotSystemEvent,
+        now: Long = TimeUtils.now(),
+    ) {
+        val json = row.toAppEvent(signer.pubKey, now).toJson().dropLast(1) + ",\"sig\":\"\"}"
+        persistDecryptedMessage(nostrGroupId, json)
+        Event.fromJsonOrNull(json)?.let { onSystemRowDerived?.invoke(nostrGroupId, it) }
+    }
+
     /** [commitAndPublish] for the ReInit flow ([MarmotGroupReInit]), on the group's own relays. */
     internal suspend fun publishReInitCommit(
         nostrGroupId: HexKey,

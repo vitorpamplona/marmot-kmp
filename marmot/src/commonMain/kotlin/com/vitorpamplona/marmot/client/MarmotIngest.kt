@@ -372,7 +372,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             recordRetentionForCurrentEpoch(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
             // A ReInit Welcome that arrived before this commit froze the group can join now.
-            reInit.onCommitApplied(result.groupId)
+            reInit.onCommitApplied(result.groupId, result.committer)
             MarmotIngestResult.Commit(result)
         }
 

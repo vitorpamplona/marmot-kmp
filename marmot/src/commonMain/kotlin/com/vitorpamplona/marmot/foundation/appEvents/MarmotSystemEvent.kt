@@ -44,6 +44,13 @@ enum class MarmotSystemType(
      * so only marmot-kmp clients derive it; rows are local derivations, so no peer has to read it.
      */
     GROUP_DESCRIPTION_CHANGED("group_description_changed", "Group description changed"),
+
+    /**
+     * A ReInit committed in this group and its members move to a successor
+     * (`protocol-core/reinit.md`): MDK's `group_reinitialized`, with the successor's MLS group id
+     * and ciphersuite.
+     */
+    GROUP_REINITIALIZED("group_reinitialized", "Group reinitialized"),
     ;
 
     companion object {
@@ -80,6 +87,10 @@ class MarmotSystemEvent(
     val oldRetentionSeconds: Long? = null,
     /** The duration after, in seconds (0 = off), for [MarmotSystemType.DISAPPEARING_TIMER_CHANGED]. */
     val newRetentionSeconds: Long? = null,
+    /** The successor's MLS group id (hex), for [MarmotSystemType.GROUP_REINITIALIZED]. */
+    val newGroupId: String? = null,
+    /** The successor's ciphersuite, for [MarmotSystemType.GROUP_REINITIALIZED]. */
+    val newCiphersuite: Int? = null,
 ) {
     /**
      * The `content` JSON.
@@ -121,6 +132,17 @@ class MarmotSystemEvent(
         newRetentionSeconds?.let {
             if (!first) sb.append(',')
             sb.append("\"new_retention_seconds\":").append(it)
+            first = false
+        }
+        // MDK's keys: the successor's group id as lowercase hex, its ciphersuite as a JSON number.
+        newGroupId?.let {
+            if (!first) sb.append(',')
+            sb.append("\"new_group_id\":\"").append(it).append("\"")
+            first = false
+        }
+        newCiphersuite?.let {
+            if (!first) sb.append(',')
+            sb.append("\"new_ciphersuite\":").append(it)
         }
         sb.append("}}")
         return sb.toString()
@@ -174,6 +196,8 @@ class MarmotSystemEvent(
                     text = if (obj.containsKey("text")) obj.string("text") else type.defaultText,
                     oldRetentionSeconds = data?.takeIf { it.containsKey("old_retention_seconds") }?.long("old_retention_seconds"),
                     newRetentionSeconds = data?.takeIf { it.containsKey("new_retention_seconds") }?.long("new_retention_seconds"),
+                    newGroupId = data?.takeIf { it.containsKey("new_group_id") }?.string("new_group_id"),
+                    newCiphersuite = data?.takeIf { it.containsKey("new_ciphersuite") }?.int("new_ciphersuite"),
                 )
             } catch (_: Exception) {
                 null
