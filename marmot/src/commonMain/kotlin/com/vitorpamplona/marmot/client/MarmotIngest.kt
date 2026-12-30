@@ -366,6 +366,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
+            if (result.selfRemovedLeaves.isNotEmpty()) deviceGroups?.onSelfRemoved(result.groupId, result.selfRemovedLeaves)
             MarmotIngestResult.Commit(result)
         }
 

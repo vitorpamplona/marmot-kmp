@@ -22,6 +22,8 @@ package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeLocator
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotJson
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
@@ -271,6 +273,9 @@ class PrivateKeyPackageHandOff(
  *   [inviter] (x-only key of the other account that invited the sender's copy) and [confirmed] (the
  *   sender's copy is confirmed and has no generation). A V3 that forwards nothing, or is confirmed
  *   beside a generation, is invalid. [choose] picks the version a sender uses.
+ * - V4 (`SiblingWelcomeV4`) is V3's fields, where forwarding nothing is allowed, then the Commit's
+ *   [ratchetTree] reference (`RatchetTreeReferenceV1`): the Welcome carries only this KeyPackage's
+ *   secrets and no inline tree. Byte for byte as MDK's `cgka-engine` `SiblingWelcome`.
  */
 @OptIn(ExperimentalEncodingApi::class)
 class SiblingWelcome(
@@ -283,9 +288,26 @@ class SiblingWelcome(
     val keyPackageRef: HexKey,
     val welcome: ByteArray,
     val relays: List<String>,
+    /** Version 4 only: where the chat's ratchet tree is, as an encrypted blob. */
+    val ratchetTree: RatchetTreeReference? = null,
 ) {
+    /** The shape before [ratchetTree], kept so code compiled against it still links. */
+    @Deprecated("Use the constructor with ratchetTree. Removed in 4.0.0.", level = DeprecationLevel.HIDDEN)
+    constructor(
+        version: Int,
+        from: HexKey,
+        to: HexKey,
+        invitationGeneration: HexKey?,
+        inviter: HexKey?,
+        confirmed: Boolean,
+        keyPackageRef: HexKey,
+        welcome: ByteArray,
+        relays: List<String>,
+    ) : this(version, from, to, invitationGeneration, inviter, confirmed, keyPackageRef, welcome, relays, null)
+
     init {
         require(isSlotHex(from) && isSlotHex(to)) { "a sibling Welcome names two slots" }
+        require((version == 4) == (ratchetTree != null)) { "only version 4 carries a ratchet tree reference, and it always does" }
         require(keyPackageRef.length % 2 == 0 && keyPackageRef.length / 2 in 1..64 && LOWER_HEX.matches(keyPackageRef)) { "key_package_ref must be 1 to 64 bytes" }
         invitationGeneration?.let { require(isSlotHex(it)) { "invitation_generation is 32 bytes" } }
         inviter?.let { require(isSlotHex(it)) { "inviter is 32 bytes" } }
@@ -300,6 +322,10 @@ class SiblingWelcome(
 
             3 -> {
                 require(inviter != null || confirmed) { "version 3 forwards an inviter or a confirmation" }
+                require(!(confirmed && invitationGeneration != null)) { "a confirmed copy with a generation is settled by its decision" }
+            }
+
+            4 -> {
                 require(!(confirmed && invitationGeneration != null)) { "a confirmed copy with a generation is settled by its decision" }
             }
 
@@ -321,7 +347,7 @@ class SiblingWelcome(
                 w.putBytes(invitationGeneration!!.hexToByteArray())
             }
 
-            3 -> {
+            3, 4 -> {
                 putOptional32(w, invitationGeneration)
                 putOptional32(w, inviter)
                 w.putUint8(if (confirmed) 1 else 0)
@@ -332,6 +358,7 @@ class SiblingWelcome(
         val relayBytes = TlsWriter()
         relays.forEach { relayBytes.putOpaqueVarInt(it.encodeToByteArray()) }
         w.putOpaqueVarInt(relayBytes.toByteArray())
+        ratchetTree?.let { putRatchetTree(w, it) }
         return Base64.Default.encode(w.toByteArray())
     }
 
@@ -363,6 +390,42 @@ class SiblingWelcome(
             }
         }
 
+        /** `RatchetTreeReferenceV1`: version 1, the blob's hash and size, `available_until`, and its locators. */
+        private fun putRatchetTree(
+            w: TlsWriter,
+            reference: RatchetTreeReference,
+        ) {
+            w.putUint8(RATCHET_TREE_REFERENCE_VERSION)
+            w.putBytes(reference.blobSha256.hexToByteArray())
+            w.putUint32(reference.blobSize)
+            w.putUint64(reference.availableUntil.toLong())
+            val locators = TlsWriter()
+            reference.locators.forEach {
+                locators.putOpaqueVarInt(it.kind.encodeToByteArray())
+                locators.putOpaqueVarInt(it.value.encodeToByteArray())
+            }
+            w.putOpaqueVarInt(locators.toByteArray())
+        }
+
+        private fun readRatchetTree(r: TlsReader): RatchetTreeReference {
+            require(r.readUint8() == RATCHET_TREE_REFERENCE_VERSION) { "unknown ratchet tree reference version" }
+            val hash = r.readBytes(32).toHexKey()
+            val size = r.readUint32()
+            val until = r.readUint64().toULong()
+            val lr = TlsReader(r.readOpaqueVarInt())
+            val locators = ArrayList<RatchetTreeLocator>()
+            while (lr.hasRemaining) {
+                require(locators.size < RatchetTreeReference.MAX_LOCATORS) { "too many locators" }
+                val kind = lr.readOpaqueVarInt().decodeToString(throwOnInvalidSequence = true)
+                val value = lr.readOpaqueVarInt().decodeToString(throwOnInvalidSequence = true)
+                locators.add(RatchetTreeLocator(kind, value))
+            }
+            // The reference's own rules: 1 to 4 unique, well-formed locators, a 64-byte-or-larger blob.
+            return RatchetTreeReference(locators, hash, size, until)
+        }
+
+        private const val RATCHET_TREE_REFERENCE_VERSION = 1
+
         private fun readOptional32(r: TlsReader): HexKey? =
             when (r.readUint8()) {
                 0 -> null
@@ -370,7 +433,7 @@ class SiblingWelcome(
                 else -> throw IllegalArgumentException("invalid presence byte")
             }
 
-        /** The sibling Welcome, or null unless [content] decodes exactly as one of the three versions. */
+        /** The sibling Welcome, or null unless [content] decodes exactly as one of the four versions. */
         fun parse(content: String): SiblingWelcome? =
             try {
                 val bytes = Base64.Default.decode(content)
@@ -389,7 +452,7 @@ class SiblingWelcome(
                         generation = r.readBytes(32).toHexKey()
                     }
 
-                    3 -> {
+                    3, 4 -> {
                         generation = readOptional32(r)
                         inviter = readOptional32(r)
                         confirmed =
@@ -407,6 +470,7 @@ class SiblingWelcome(
                 val ref = r.readOpaqueVarInt().toHexKey()
                 val welcome = readMlsMessage(r, WireFormat.WELCOME)
                 val rr = TlsReader(r.readOpaqueVarInt())
+                val tree = if (version == 4) readRatchetTree(r) else null
                 require(!r.hasRemaining) { "trailing bytes" }
                 val relays = ArrayList<String>()
                 while (rr.hasRemaining) {
@@ -414,7 +478,7 @@ class SiblingWelcome(
                     require(url.size in 1..NostrRoutingV1.MAX_RELAY_URL_BYTES) { "relay URL out of bounds" }
                     relays.add(url.decodeToString(throwOnInvalidSequence = true))
                 }
-                SiblingWelcome(version, from, to, generation, inviter, confirmed, ref, welcome, relays)
+                SiblingWelcome(version, from, to, generation, inviter, confirmed, ref, welcome, relays, tree)
             } catch (e: Exception) {
                 null
             }
