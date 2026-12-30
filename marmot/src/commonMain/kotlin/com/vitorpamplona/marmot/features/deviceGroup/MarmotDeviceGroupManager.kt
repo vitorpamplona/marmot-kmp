@@ -2253,7 +2253,8 @@ class MarmotDeviceGroupManager internal constructor(
         return runCatching {
             val kp = KeyPackageBundleCodec.decode(bundle).keyPackage
             val advertised = AccountDevicesV1.advertised(kp.leafNode.extensions)
-            val expected = m.supportedComponents - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+            // What a KeyPackage minted now advertises: 0x8010 only while a ReInit target suite runs.
+            val expected = CurrentProfileGroupFactory.withReInitAdvertisement(m.supportedComponents, m.supportedCiphersuites) - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
             advertised.containsAll(expected) && (!m.keyPackageRotationManager.advertiseRatchetTreeReference || MarmotCapabilities.joinsFromTreeReference(kp))
         }.getOrDefault(true)
     }
