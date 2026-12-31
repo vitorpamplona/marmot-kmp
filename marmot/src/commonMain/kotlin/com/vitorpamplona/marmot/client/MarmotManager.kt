@@ -758,7 +758,41 @@ class MarmotManager(
         // inboundProcessor, so senders that omit the h-tag are handled transparently.
         val result = inboundProcessor.processWelcome(welcomeEvent, hintNostrGroupId)
         afterWelcome(result)
+        // Another device's delivery of a Welcome into a chat this one already holds (MDK
+        // `joined_welcome_names_another_key_package`): it names a KeyPackage this device never held.
+        if (result is WelcomeResult.AlreadyJoined) {
+            val named = welcomeEvent.keyPackageEventId()
+            if (named != null && keyPackageRotationManager.findBundleByEventId(named) == null && !namesOwnKeyPackage(welcomeEvent)) welcomeNotAddressedToThisDevice()
+        }
         return result
+    }
+
+    /** Whether one of [welcomeEvent]'s secrets is for a KeyPackage this device holds the private half of. */
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun namesOwnKeyPackage(welcomeEvent: WelcomeEvent): Boolean =
+        try {
+            inboundProcessor.findBundleForWelcome(Base64.decode(welcomeEvent.welcomeBase64())) != null
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+
+    /**
+     * Called, outside any lock of this manager, for every Welcome delivery that names a KeyPackage
+     * of this account this device never held: one meant for another of its devices, perhaps a new
+     * sign-in (MDK nudges its sign-in check on it, mdk#2628). A hint only: a front end brings its
+     * next sign-in check forward ([com.vitorpamplona.marmot.features.deviceGroup.SignInCheckSchedule.nudge]),
+     * never treats it as evidence. Must not block or call back into this manager.
+     */
+    @Volatile
+    var onWelcomeNotAddressedToThisDevice: (() -> Unit)? = null
+
+    internal fun welcomeNotAddressedToThisDevice() {
+        try {
+            onWelcomeNotAddressedToThisDevice?.invoke()
+        } catch (e: Exception) {
+            Log.w("MarmotManager", "the not-addressed Welcome hook threw", e)
+        }
     }
 
     /**

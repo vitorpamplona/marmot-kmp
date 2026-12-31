@@ -145,7 +145,18 @@ private suspend fun MarmotManager.ingestGiftWrap(wrap: GiftWrapEvent): MarmotIng
     if (isTerminallyIngested(wrap.id)) return MarmotIngestResult.Ignored("already ingested")
     val result = ingestGiftWrapUncached(wrap)
     if (result.isTerminalForWelcome()) markTerminallyIngested(wrap.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
+}
+
+/**
+ * A Welcome naming a KeyPackage this device never held (a kind 444 `e` or `i` tag, or a kind 442 no
+ * local wrap key opens) is a delivery to another device of this account: MDK (`sync.rs`
+ * `ingest_delivery`, mdk#2628) takes it as a reason to look for a new sign-in. Reported once per
+ * delivery, since a terminal delivery is never ingested again.
+ */
+private fun MarmotManager.noteIfNotAddressedToThisDevice(result: MarmotIngestResult) {
+    if (result is MarmotIngestResult.Failure && result.message.contains("No matching KeyPackageBundle")) welcomeNotAddressedToThisDevice()
 }
 
 /**
@@ -167,6 +178,7 @@ suspend fun MarmotManager.ingestWelcome(welcome: WelcomeEvent): MarmotIngestResu
             MarmotIngestResult.Failure("welcome failed: ${e.message}", e)
         }
     if (result.isTerminalForWelcome()) markTerminallyIngested(welcome.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
 }
 
@@ -258,6 +270,7 @@ suspend fun MarmotManager.ingestPqWelcome(rumor: Event): MarmotIngestResult {
             MarmotIngestResult.Failure("welcome failed: ${e.message}", e)
         }
     if (result.isTerminalForWelcome()) markTerminallyIngested(rumor.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
 }
 
