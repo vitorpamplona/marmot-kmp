@@ -299,6 +299,36 @@ class DeviceGroupSignInsTest {
             assertTrue(a.signIns.signIns().isEmpty())
         }
 
+    /**
+     * A sign-in that publishes `0x0001` and `0x0020` is one device, listed by its primary slot; one
+     * whose read shows only its `0x0020` KeyPackage is still a sign-in, listed by that slot (MDK
+     * `sign_ins.rs`: an unpaired fresh secondary is `Unrecognized`, never dropped as a secondary).
+     */
+    @Test
+    fun aSignInWithASecondarySuiteIsListedOnceAndAnUnpairedSecondaryStillCounts() =
+        runBlocking {
+            val keys = KeyPair()
+            val a = Device(keys)
+            a.groups.start()
+            val own = a.publish()
+            assertTrue(check(a, listOf(own)).signIns.isEmpty())
+
+            val e = Device(keys)
+            e.manager.supportedCiphersuites = listOf(MlsCiphersuite.DEFAULT.id, MlsCiphersuite.PQ.id)
+            val primary = e.publish()
+            val secondary = e.manager.generateKeyPackageEvent(emptyList(), MlsCiphersuite.PQ)
+            assertEquals(KeyPackageSlots.deriveSuiteSlotHex(e.slot(), MlsCiphersuite.PQ.id), secondary.dTag())
+            assertEquals(listOf(e.slot()), check(a, listOf(own, primary, secondary)).signIns.map { it.slot })
+
+            val f = Device(keys)
+            f.manager.supportedCiphersuites = listOf(MlsCiphersuite.DEFAULT.id, MlsCiphersuite.PQ.id)
+            f.publish()
+            val onlySecondary = f.manager.generateKeyPackageEvent(emptyList(), MlsCiphersuite.PQ)
+            val listed = check(a, listOf(own, primary, secondary, onlySecondary)).signIns
+            assertEquals(setOf(e.slot(), onlySecondary.dTag()), listed.map { it.slot }.toSet())
+            assertTrue(listed.all { it.kind == MarmotDeviceGroupManager.SignInClass.NEW_SIGN_IN })
+        }
+
     @Test
     fun aSecondarySlotOfARosterDeviceCountsAsItOnlyWhenItsLeafListsTheSuite() =
         runBlocking {
