@@ -3490,21 +3490,20 @@ class MarmotDeviceGroupManager internal constructor(
         what: String,
     ): Boolean = if (events.isEmpty()) true else withOutboxNotifyLock { queueLocked(events, what) }
 
-    /**
-     * The devices (slot to `linked_at`) the last broadcast was queued for, and those a relay took it
-     * for ([ackOutbox] acknowledged all of it). Kept in memory: a start broadcast rebuilds both. Until
-     * this process broadcast, a device linked by the stored `lastBroadcast` counts as reached.
+    /*
+     * The last broadcast as MDK keeps it (`small_state_sync`, `small_state_broadcast_devices`), in the
+     * account-sync record (version 2): the devices (slot to `linked_at`) it was queued for, those a relay
+     * took it for ([ackOutbox] acknowledged all of it), the tip it was made at, the ids still in flight,
+     * and whether an answer or a start broadcast is owed. A record from before version 2 knows none of
+     * it: a device linked by the stored `lastBroadcast` counts as reached until the next broadcast.
      */
-    private var broadcastFor: Map<HexKey, Long>? = null
-    private var broadcastReached: Map<HexKey, Long>? = null
-    private var broadcastInFlight: Pair<Set<HexKey>, Map<HexKey, Long>>? = null
-    private var lastBroadcastTip: Long? = null
 
-    /** A sibling's broadcast request arrived within the hour of the last answer: answered once the hour is over. */
-    private var broadcastAnswerOwed = false
-
-    /** A start broadcast ([broadcastDue] with `start`) that waited for this device's tag. */
-    private var startBroadcastOwed = false
+    /** Reads the account-sync record again, applies [change] and saves it when it changed. */
+    private suspend fun updateSync(change: (AccountSyncState) -> AccountSyncState) {
+        val s = sync()
+        val next = change(s)
+        if (next != s) syncStore.save(next)
+    }
 
     private fun linkedBy(
         roster: DeviceRosterV1?,
@@ -3527,35 +3526,34 @@ class MarmotDeviceGroupManager internal constructor(
         now: Long,
         start: Boolean,
     ): String? {
-        if (start || startBroadcastOwed) return "start"
+        if (start || s.startBroadcastOwed) return "start"
         if (s.lastBroadcast == 0L) return "first"
         if (now < s.lastBroadcast) return "clock"
         if (now - s.lastBroadcast >= BROADCAST_INTERVAL_SECS) return "daily"
         val roster = roster()
-        val sent = broadcastFor ?: linkedBy(roster, s.lastBroadcast)
+        val sent = s.broadcastFor ?: linkedBy(roster, s.lastBroadcast)
         if (roster != null && roster.devices.any { sent[it.slot] != it.linkedAt }) return "new device"
         val tip = deviceGroup()?.epoch
-        val lastTip = lastBroadcastTip
+        val lastTip = s.broadcastTip
         if (tip != null && lastTip != null && tip > lastTip + BROADCAST_TIP_WINDOW) return "tip"
-        if (broadcastAnswerOwed && now - s.lastRequestAnswered >= REQUEST_ANSWER_INTERVAL_SECS) return "answer"
+        if (s.broadcastAnswerOwed && now - s.lastRequestAnswered >= REQUEST_ANSWER_INTERVAL_SECS) return "answer"
         return null
     }
 
     /** Records a full broadcast [events] queued at [now] for the roster as it is. Caller holds [lock]. */
     private suspend fun recordBroadcastLocked(events: List<OutboundGroupEvent>) {
         val devices = roster()?.devices.orEmpty().associate { it.slot to it.linkedAt }
-        broadcastFor = devices
-        lastBroadcastTip = deviceGroup()?.epoch
-        broadcastInFlight = events.mapTo(HashSet()) { it.signedEvent.id } to devices
-        if (events.isEmpty()) broadcastReached = devices
+        val tip = deviceGroup()?.epoch
+        val ids = events.mapTo(LinkedHashSet()) { it.signedEvent.id }
+        updateSync { it.copy(broadcastFor = devices, broadcastTip = tip, broadcastInFlight = ids, broadcastReached = if (ids.isEmpty()) devices else it.broadcastReached) }
     }
 
     /** After [ackOutbox] removed [acked]: a broadcast all of whose events a relay took reached its devices. */
-    private fun noteBroadcastAcked() {
-        val (ids, devices) = broadcastInFlight ?: return
-        if (outbox.none { it.signedEvent.id in ids }) {
-            broadcastReached = devices
-            broadcastInFlight = null
+    private suspend fun noteBroadcastAcked() {
+        val s = sync()
+        if (s.broadcastInFlight.isEmpty()) return
+        if (outbox.none { it.signedEvent.id in s.broadcastInFlight }) {
+            syncStore.save(s.copy(broadcastReached = s.broadcastFor.orEmpty(), broadcastInFlight = emptySet()))
         }
     }
 
@@ -3569,7 +3567,8 @@ class MarmotDeviceGroupManager internal constructor(
         linkedAt: Long,
     ): Boolean {
         // Once this process broadcast, only what a relay took counts; before, the stored `lastBroadcast`.
-        val reached = if (broadcastFor != null) broadcastReached.orEmpty() else linkedBy(roster(), sync().lastBroadcast)
+        val s = sync()
+        val reached = if (s.broadcastFor != null) s.broadcastReached.orEmpty() else linkedBy(roster(), s.lastBroadcast)
         return reached[slot] == linkedAt
     }
 
@@ -3596,14 +3595,14 @@ class MarmotDeviceGroupManager internal constructor(
         if (!trust().trustsDeviceGroup) return emptyList()
         val s = sync()
         val reason = broadcastReason(s, now, start) ?: return emptyList()
-        val request = start || startBroadcastOwed
+        val request = start || s.startBroadcastOwed
         if (!ownLeafTagged()) {
-            if (request) startBroadcastOwed = true
+            if (request) updateSync { it.copy(startBroadcastOwed = true) }
             return emptyList()
         }
         val updatePayloads = SmallStateMessages.updates(s.items)
         if (!hasOutboxCapacity(updatePayloads.size + (if (request) 1 else 0))) {
-            if (request) startBroadcastOwed = true
+            if (request) updateSync { it.copy(startBroadcastOwed = true) }
             Log.w(TAG) { "the small-state broadcast ($reason) waits for room in the device-group outbox" }
             return emptyList()
         }
@@ -3611,12 +3610,15 @@ class MarmotDeviceGroupManager internal constructor(
         if (request) out.add(deviceGroupEvent(SmallStateMessages.BROADCAST_REQUEST_KIND, SmallStateMessages.BROADCAST_REQUEST, now))
         if (out.isNotEmpty()) enqueueOutbox(out)
         recordBroadcastLocked(out)
-        startBroadcastOwed = false
-        val answering = broadcastAnswerOwed
-        broadcastAnswerOwed = false
         Log.d(TAG) { "small-state broadcast ($reason): ${out.size} event(s)" }
-        val latest = sync()
-        syncStore.save(latest.copy(lastBroadcast = now, lastRequestAnswered = if (answering) maxOf(now, latest.lastRequestAnswered) else latest.lastRequestAnswered))
+        updateSync { latest ->
+            latest.copy(
+                lastBroadcast = now,
+                lastRequestAnswered = if (latest.broadcastAnswerOwed) maxOf(now, latest.lastRequestAnswered) else latest.lastRequestAnswered,
+                startBroadcastOwed = false,
+                broadcastAnswerOwed = false,
+            )
+        }
         return out
     }
 
@@ -3661,7 +3663,7 @@ class MarmotDeviceGroupManager internal constructor(
         // At most one answering broadcast an hour; one asked for within it is owed, not dropped
         // (MDK `answer_owed`): [broadcastDue] makes it once the hour is over.
         if (now - s.lastRequestAnswered < REQUEST_ANSWER_INTERVAL_SECS) {
-            broadcastAnswerOwed = true
+            updateSync { it.copy(broadcastAnswerOwed = true) }
             return
         }
         if (!trust().trustsDeviceGroup || s.items.isEmpty()) {
@@ -3677,7 +3679,7 @@ class MarmotDeviceGroupManager internal constructor(
         val events = sendItems(s.items, now)
         if (events.isNotEmpty()) enqueueOutbox(events)
         recordBroadcastLocked(events)
-        broadcastAnswerOwed = false
+        updateSync { it.copy(broadcastAnswerOwed = false) }
         markBroadcastRequestAnswered(now)
         if (rewindBroadcastPending || broadcastRequestPending) {
             rewindBroadcastPending = false
