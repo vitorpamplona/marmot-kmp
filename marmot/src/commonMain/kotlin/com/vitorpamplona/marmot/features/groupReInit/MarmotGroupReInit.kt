@@ -139,6 +139,32 @@ enum class ReInitSuccessorStatus {
 class MarmotGroupReInit internal constructor(
     private val m: MarmotManager,
 ) {
+    /**
+     * Every ReInit this device followed or ran, as MDK's continuity edges: what a backup lists in
+     * its lineage and what a restore checks against the successor's origin. A predecessor-successor
+     * pair stored without one (a layout-1 store) is read off the successor's origin while it still
+     * carries one.
+     */
+    suspend fun reInitLinks(): List<ReInitLineageLink> {
+        val s = mutex.withLock { state() }
+        val missing =
+            s.lineage.filter { (old, _) -> s.links.none { it.oldNostrGroupId == old } }.mapNotNull { (old, new) ->
+                m.groupManager.getGroup(new)?.let { linkOf(old, new, it) }
+            }
+        return s.links + missing
+    }
+
+    private fun linkOf(
+        oldNostrGroupId: HexKey,
+        successorNostrGroupId: HexKey,
+        successor: MlsGroup,
+    ): ReInitLineageLink? {
+        val origin = GroupReInitV1.originIn(successor.view().extensions) ?: return null
+        return ReInitLineageLink(oldNostrGroupId, successorNostrGroupId, origin.oldGroupId, successor.groupId, origin.oldGroupEpoch, successor.cipherSuite.id, origin.primaryCreatorSignatureKey)
+    }
+
+    private fun List<ReInitLineageLink>.withLink(link: ReInitLineageLink?): List<ReInitLineageLink> = if (link == null) this else filterNot { it.oldNostrGroupId == link.oldNostrGroupId } + link
+
     /** Where the offers, open upgrades and lineage live; set before [restore]. The app encrypts it at rest. */
     @Volatile
     var store: MarmotReInitStore = InMemoryMarmotReInitStore()
@@ -161,14 +187,6 @@ class MarmotGroupReInit internal constructor(
 
     private val mutex = Mutex()
     private var loaded: ReInitStoreState? = null
-
-    /** A request this member owes an answer to, after its jitter; one per group (MDK's `reinit_offers_owed`). */
-    private class OwedAnswer(
-        val request: ReInitKeyPackageRequestV1,
-        val dueAt: Long,
-    )
-
-    private val owedAnswers = mutableMapOf<HexKey, OwedAnswer>()
 
     private val lineageFlow = MutableStateFlow<Map<HexKey, HexKey>>(emptyMap())
 
@@ -511,6 +529,7 @@ class MarmotGroupReInit internal constructor(
                     upgrades = s.upgrades.filterNot { it.nostrGroupId == nostrGroupId },
                     pendingWelcomes = s.pendingWelcomes + deliveries.map { (it, until) -> ReInitPendingWelcome(it.giftWrapEvent.id, it.recipientPubKey, it.giftWrapEvent.toJson(), it.welcomeKind, until) },
                     lineage = s.lineage + (nostrGroupId to newNostrId),
+                    links = s.links.withLink(linkOf(nostrGroupId, newNostrId, successor.group)),
                     // The resumption PSK has done its work: MDK's `resumption_psk_erased`.
                     predecessors = s.predecessors.map { if (it.nostrGroupId == nostrGroupId) it.copy(erased = true) else it },
                     deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == nostrGroupId },
@@ -580,6 +599,16 @@ class MarmotGroupReInit internal constructor(
             }
         }
         return acted
+    }
+
+    /**
+     * Sends what this device owes and nothing more: the outbox, then every answer whose jitter ran
+     * out. The member half of [advance], for a client without its timer (`amy` between verbs), so
+     * it starts no upgrade of its own. Returns how many messages a relay took.
+     */
+    suspend fun sendOwed(now: Long = TimeUtils.now()): Int {
+        if (!isSupported || m.isUnlinkedDevice()) return 0
+        return flushOutbox() + answerOwed(now)
     }
 
     private enum class StepOutcome { IDLE, ACTED, SENT }
@@ -727,7 +756,11 @@ class MarmotGroupReInit internal constructor(
                     if (request.targetCiphersuite !in m.supportedCiphersuites) return
                     // One owed answer per group: a newer request replaces the older one.
                     val due = now + answerDelay()
-                    mutex.withLock { owedAnswers[nostrGroupId] = OwedAnswer(request, due) }
+                    mutex.withLock {
+                        val s = state()
+                        val owed = ReInitOwedAnswer(nostrGroupId, request.targetCiphersuite, request.requestId, due)
+                        save(s.copy(owedAnswers = s.owedAnswers.filterNot { it.nostrGroupId == nostrGroupId } + owed))
+                    }
                     if (due <= now) answerOwed(now, only = nostrGroupId)
                 }
 
@@ -745,30 +778,31 @@ class MarmotGroupReInit internal constructor(
     /**
      * Sends every owed answer whose jitter ran out (just [only]'s, when given). One whose group is
      * not `Stable` stays owed; one that fails any other way is dropped, and the admin asks again.
+     * Returns how many a relay took (one it did not stays in the outbox).
      */
     private suspend fun answerOwed(
         now: Long,
         only: HexKey? = null,
-    ) {
-        val due =
-            mutex.withLock {
-                owedAnswers.filter { (g, a) -> (only == null || g == only) && a.dueAt <= now }.toList()
-            }
-        for ((groupId, owed) in due) {
+    ): Int {
+        var sent = 0
+        val due = mutex.withLock { state().owedAnswers.filter { (only == null || it.nostrGroupId == only) && it.dueAt <= now } }
+        for (owed in due) {
+            val groupId = owed.nostrGroupId
             val group = m.groupManager.getGroup(groupId)
-            if (group == null || group.reInitPending != null) {
-                mutex.withLock { owedAnswers.remove(groupId) }
-                continue
+            if (group != null && group.reInitPending == null && m.lifecycle(groupId) != GroupLifecycleState.STABLE) continue
+            mutex.withLock {
+                val s = state()
+                save(s.copy(owedAnswers = s.owedAnswers.filterNot { it.nostrGroupId == groupId && it.requestId == owed.requestId }))
             }
-            if (m.lifecycle(groupId) != GroupLifecycleState.STABLE) continue
-            mutex.withLock { if (owedAnswers[groupId] === owed) owedAnswers.remove(groupId) }
+            if (group == null || group.reInitPending != null) continue
             try {
-                answerRequest(groupId, group, owed.request, now)
+                if (answerRequest(groupId, group, ReInitKeyPackageRequestV1(owed.targetCiphersuite, owed.requestId), now)) sent++
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 Log.w(TAG, "Could not answer the ReInit request in ${groupId.take(8)}…", e)
             }
         }
+        return sent
     }
 
     private suspend fun answerRequest(
@@ -776,14 +810,14 @@ class MarmotGroupReInit internal constructor(
         group: MlsGroup,
         request: ReInitKeyPackageRequestV1,
         now: Long,
-    ) {
-        val suite = MlsCiphersuite.fromId(request.targetCiphersuite) ?: return
-        val ownLeaf = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return
+    ): Boolean {
+        val suite = MlsCiphersuite.fromId(request.targetCiphersuite) ?: return false
+        val ownLeaf = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return false
         val offer =
             mutex.withLock {
                 val s = state()
                 val mine = s.offers.filter { it.oldNostrGroupId == nostrGroupId && it.oldLeafIndex == group.leafIndex && it.oldLeafSignatureKey.contentEquals(ownLeaf.signatureKey) && it.targetCiphersuite == suite.id }
-                if (mine.any { request.requestId in it.answeredRequestIds }) return
+                if (mine.any { request.requestId in it.answeredRequestIds }) return false
                 // MDK's O(1) reuse: the same KeyPackage answers every request while it has a week left.
                 val retained = mine.firstOrNull { it.notAfter >= now + GroupReInitV1.MIN_OFFER_REMAINING_LIFETIME_SECS }
                 val chosen = retained ?: mintOffer(nostrGroupId, group, ownLeaf.signatureKey, suite)
@@ -794,7 +828,7 @@ class MarmotGroupReInit internal constructor(
             }
         val keyPackage = KeyPackageBundleCodec.decode(offer.bundle).keyPackage
         val content = ReInitKeyPackageOfferV1(suite.id, group.leafIndex.toLong(), group.epoch, KeyPackageUtils.frameKeyPackage(keyPackage)).encode()
-        sendAppEvent(nostrGroupId, MarmotReInitKinds.KEY_PACKAGE_OFFER, content, now)
+        return sendAppEvent(nostrGroupId, MarmotReInitKinds.KEY_PACKAGE_OFFER, content, now)
     }
 
     /**
@@ -976,6 +1010,7 @@ class MarmotGroupReInit internal constructor(
                 s.copy(
                     offers = s.offers.filterNot { it.oldNostrGroupId == oldId },
                     lineage = s.lineage + (oldId to newNostrId),
+                    links = s.links.withLink(linkOf(oldId, newNostrId, joined)),
                     // MDK's `record_reinit_accepted_welcome_in`: the digest, and the PSK erased.
                     acceptedWelcomes = (s.acceptedWelcomes + digest).takeLast(MAX_ACCEPTED_WELCOMES),
                     predecessors = s.predecessors.map { if (it.nostrGroupId == oldId) it.copy(erased = true) else it },
@@ -1237,7 +1272,7 @@ class MarmotGroupReInit internal constructor(
         kind: Int,
         content: String,
         now: Long,
-    ) {
+    ): Boolean {
         val rumor: Event = RumorAssembler.assembleRumor(m.signer.pubKey, now, kind, emptyArray(), content)
         val outbound = m.buildGroupMessage(nostrGroupId, rumor)
         val queued =
@@ -1253,6 +1288,7 @@ class MarmotGroupReInit internal constructor(
         if (!queued) Log.w(TAG) { "the ReInit outbox is full; a kind $kind in ${nostrGroupId.take(8)}… goes out once" }
         val ok = publishQueued(outbound)
         if (!ok) Log.w(TAG) { "no relay took the kind $kind in ${nostrGroupId.take(8)}…" }
+        return ok
     }
 
     private suspend fun dropUpgrade(nostrGroupId: HexKey) = mutex.withLock { save(state().let { s -> s.copy(upgrades = s.upgrades.filterNot { it.nostrGroupId == nostrGroupId }) }) }

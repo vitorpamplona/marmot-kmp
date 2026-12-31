@@ -16,8 +16,8 @@ siblings (ReInit)". MDK: `cgka-engine/src/reinit.rs`, `marmot-app` auto upgrade.
   `authorizeCommit(..., hasUpdatePath)`, and `GroupView.groupId`/`epoch`.
 - **Codecs**: `GroupReInitV1` (the GroupContext origin and the LeafNode leaf proof,
   `MarmotReInitLeafV1`), `ReInitKeyPackageRequestV1` (kind 462, canonical JSON) and
-  `ReInitKeyPackageOfferV1` (kind 463, padded binary, base64). Mirrored MDK codec tests; no MDK
-  vectors (none are published, and this machine has no Rust toolchain to make some).
+  `ReInitKeyPackageOfferV1` (kind 463, padded binary, base64). Mirrored MDK codec tests, and since
+  the second pass MDK-run vectors both ways (below).
 - **Rules** (`GroupReInitRules`, MDK's names in the failure messages): allowed upgrades (strictly up:
   `0x0001` to `0x0020`), readiness, `validate_reinit_proposal_against_parent` (carried components
   byte-equal, `0x8004` with a rotated `nostr_group_id` and relays an admin may change, `0x8010`
@@ -55,7 +55,7 @@ Each place the first pass differed from MDK 0.24.0, and what it does now:
 | Topic | MDK 0.24.0 | Now |
 |---|---|---|
 | Who may send a 462 / commit | active admin, `Stable` group | the same (`upgradeBlockerNow` adds the lifecycle rule) |
-| Answering a 462 | jitter `[5, min(60, delay_max)]` s, one owed answer per group, in memory; kept owed while not `Stable` | the same (`autoUpgradeDelayMaxSecs = 0` answers at once, as `MaintenanceTiming::immediate()`) |
+| Answering a 462 | jitter `[5, min(60, delay_max)]` s, one owed answer per group, in memory; kept owed while not `Stable` | the same, but the owed answer is in the store (layout 2), so a one-shot `amy` that exits inside the jitter still answers on its next run (`autoUpgradeDelayMaxSecs = 0` answers at once, as `MaintenanceTiming::immediate()`) |
 | Recording a 463 | no week-left rule on receipt; newest per leaf by `sending_epoch` | the same |
 | Selecting offers | every other leaf needs a valid offer with 7 days left, under its current leaf key | `missingOffers(now)` validates each against the leaf as it is now |
 | Auto-upgrade delays | `rand[0, 900]` s before the 462 and again before the commit; 1 send per pass | the same (`PHASE_SCHEDULED`, `dueAt`) |
@@ -74,6 +74,15 @@ Each place the first pass differed from MDK 0.24.0, and what it does now:
 | Successor notice | `Awaiting` -> `NotReceived` after a day (or the deadline), `Dismissed` | `successorStatus`, `dismissSuccessorNotice` |
 | Old-group traffic | dropped once settled (`Ignored{UnknownGroup}`) | dropped with a terminal marker (`RETIRED`) |
 | 462/463 delivery | the normal durable outbox | a durable outbox in the ReInit store (layout `marmot-reinit-v2`), flushed by `advance`; one sealed for an older epoch is dropped |
+| Continuity edges | `AppReInitContinuityEdge` (predecessor and successor MLS ids, `old_group_epoch`, new suite), which backups list and a restore checks against the successor's origin | `ReInitLineageLink` in the store (both ids of both groups, the origin's epoch and creator key, the suite), `reInitLinks()`; a pair stored without one is read off the successor's origin |
+| A one-shot client | n/a (MDK runs in a long-lived process) | `sendOwed()` sends the outbox and the answers due without the admin timer; `amy` calls it after every sync |
+
+MDK vectors (`marmot/tools/mdk-vector-gen/reinit`): `mdk-reinit-gen` runs three MDK clients through
+a ReInit and `MdkReInitVectorTest` follows it (request and offers byte for byte, offer validation,
+the proposal's origin, the successor's extensions, rotated routing, tree bijection and leaf
+proofs). `verify-amethyst-reinit` has MDK's codecs and OpenMLS check one of ours
+(`GroupReInitMdkParityTest.writesOurReInitForMdkToVerify`). MDK's Welcome validation is
+crate-private, so a full MDK join of our successor is left to the interop cells (154).
 
 Still different, on purpose:
 

@@ -169,6 +169,40 @@ class ReInitDeferredWelcome(
     val rumorJson: String,
 )
 
+/**
+ * A kind 462 this member owes an offer to, sent once [dueAt] passes (MDK's `reinit_offers_owed`,
+ * one per group). MDK holds it in memory; a one-shot client (`amy`) exits inside the jitter, so
+ * it is stored here.
+ */
+class ReInitOwedAnswer(
+    val nostrGroupId: String,
+    val targetCiphersuite: Int,
+    val requestId: String,
+    val dueAt: Long,
+)
+
+/**
+ * One ReInit this device took part in, what MDK keeps as a continuity edge
+ * (`AppReInitContinuityEdge`) and a backup's lineage names (`{"predecessor", "successor",
+ * "old_epoch", "ciphersuite"}`): the replaced group and the group that replaced it, by both ids,
+ * and the successor's origin ([GroupReInitV1.Origin][com.vitorpamplona.marmot.appComponents.GroupReInitV1.Origin]).
+ * MDK's restore refuses a link unless the successor's origin names [oldGroupId] and [oldGroupEpoch].
+ */
+class ReInitLineageLink(
+    val oldNostrGroupId: String,
+    val successorNostrGroupId: String,
+    /** The replaced group's MLS group id: a backup link's `predecessor` (hex). */
+    val oldGroupId: ByteArray,
+    /** The successor's MLS group id: a backup link's `successor` (hex). */
+    val successorGroupId: ByteArray,
+    /** The origin's `old_group_epoch`: the predecessor's epoch after the ReInit commit, a backup link's `old_epoch`. */
+    val oldGroupEpoch: Long,
+    /** The successor's ciphersuite, a backup link's `ciphersuite`. */
+    val ciphersuite: Int,
+    /** The origin's `primary_creator_signature_key`. */
+    val primaryCreatorSignatureKey: ByteArray,
+)
+
 /** Everything [MarmotReInitStore] holds. */
 class ReInitStoreState(
     val offers: List<ReInitOwnOffer> = emptyList(),
@@ -182,6 +216,8 @@ class ReInitStoreState(
     val deferredWelcomes: List<ReInitDeferredWelcome> = emptyList(),
     /** Kind 462/463 messages, sealed for their group, that no relay took yet. */
     val outbox: List<OutboundGroupEvent> = emptyList(),
+    val owedAnswers: List<ReInitOwedAnswer> = emptyList(),
+    val links: List<ReInitLineageLink> = emptyList(),
 ) {
     fun copy(
         offers: List<ReInitOwnOffer> = this.offers,
@@ -192,12 +228,14 @@ class ReInitStoreState(
         acceptedWelcomes: List<String> = this.acceptedWelcomes,
         deferredWelcomes: List<ReInitDeferredWelcome> = this.deferredWelcomes,
         outbox: List<OutboundGroupEvent> = this.outbox,
-    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox)
+        owedAnswers: List<ReInitOwedAnswer> = this.owedAnswers,
+        links: List<ReInitLineageLink> = this.links,
+    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox, owedAnswers, links)
 
     /**
      * Layout [FORMAT_V2]: layout 1's fields, in its order, each record extended at its end (see
      * [decode] for the field list), then the predecessors, accepted Welcome digests, deferred
-     * Welcomes and the outbox ([DeviceGroupOutbox]'s bytes).
+     * Welcomes, the outbox ([DeviceGroupOutbox]'s bytes), the owed answers and the lineage links.
      */
     fun encode(): ByteArray {
         val w = TlsWriter()
@@ -267,6 +305,23 @@ class ReInitStoreState(
             w.putOpaqueVarInt(d.rumorJson.encodeToByteArray())
         }
         w.putOpaqueVarInt(DeviceGroupOutbox(outbox).encode())
+        w.putUint32(owedAnswers.size.toLong())
+        for (o in owedAnswers) {
+            w.putOpaqueVarInt(o.nostrGroupId.encodeToByteArray())
+            w.putUint16(o.targetCiphersuite)
+            w.putOpaqueVarInt(o.requestId.encodeToByteArray())
+            w.putUint64(o.dueAt)
+        }
+        w.putUint32(links.size.toLong())
+        for (l in links) {
+            w.putOpaqueVarInt(l.oldNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(l.successorNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(l.oldGroupId)
+            w.putOpaqueVarInt(l.successorGroupId)
+            w.putUint64(l.oldGroupEpoch)
+            w.putUint16(l.ciphersuite)
+            w.putOpaqueVarInt(l.primaryCreatorSignatureKey)
+        }
         return w.toByteArray()
     }
 
@@ -365,8 +420,21 @@ class ReInitStoreState(
             val accepted = List(r.readUint32().toInt()) { r.readOpaqueVarInt().decodeToString() }
             val deferred = List(r.readUint32().toInt()) { ReInitDeferredWelcome(r.readOpaqueVarInt().decodeToString(), r.readOpaqueVarInt().decodeToString()) }
             val outbox = DeviceGroupOutbox.decode(r.readOpaqueVarInt()).events
+            val owed = List(r.readUint32().toInt()) { ReInitOwedAnswer(r.readOpaqueVarInt().decodeToString(), r.readUint16(), r.readOpaqueVarInt().decodeToString(), r.readUint64()) }
+            val links =
+                List(r.readUint32().toInt()) {
+                    ReInitLineageLink(
+                        oldNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                        successorNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                        oldGroupId = r.readOpaqueVarInt(),
+                        successorGroupId = r.readOpaqueVarInt(),
+                        oldGroupEpoch = r.readUint64(),
+                        ciphersuite = r.readUint16(),
+                        primaryCreatorSignatureKey = r.readOpaqueVarInt(),
+                    )
+                }
             r.requireFullyConsumed("ReInitStoreState")
-            return ReInitStoreState(offers, upgrades, welcomes, lineage, predecessors, accepted, deferred, outbox)
+            return ReInitStoreState(offers, upgrades, welcomes, lineage, predecessors, accepted, deferred, outbox, owed, links)
         }
 
         private fun readFlag(r: TlsReader): Boolean =

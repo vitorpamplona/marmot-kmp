@@ -33,15 +33,26 @@ import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.client.ingest
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.marmot.protocolCore.GroupLifecycleState
+import com.vitorpamplona.mls.InternalMlsApi
+import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import java.io.File
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -57,6 +68,7 @@ import kotlin.test.assertTrue
 class GroupReInitMdkParityTest {
     private val g = "7".repeat(64)
     private val pq = MlsCiphersuite.PQ
+    private val prettyJson = Json { prettyPrint = true }
 
     /** Every event any member published, for the others to ingest. */
     private val bus = mutableListOf<Event>()
@@ -150,6 +162,29 @@ class GroupReInitMdkParityTest {
                     .missingOffers(g)
                     .isEmpty(),
             )
+        }
+
+    @Test
+    fun anOwedAnswerOutlivesARestart() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member(delayMax = 900)
+            classicalGroup(alice, bob)
+            val now = TimeUtils.now()
+            val mark = bus.size
+            alice.manager.reInit.requestUpgrade(g, now = now)
+            bob.sync(mark)
+            // A one-shot client (`amy`) exits inside the jitter: the answer it owes is in the store.
+            assertEquals(1, bob.stored().owedAnswers.size)
+            val bytes =
+                bob.manager.reInit.store
+                    .load()
+            bob.manager.reInit.store = InMemoryMarmotReInitStore().also { it.save(bytes!!) }
+            bob.manager.reInit.restore()
+            // The one-shot client's verbs send what is owed without running the admin timer.
+            assertEquals(1, bob.manager.reInit.sendOwed(now + 61))
+            assertEquals(2, kinds(mark), "the restarted member still answers")
+            assertTrue(bob.stored().owedAnswers.isEmpty())
         }
 
     @Test
@@ -470,6 +505,181 @@ class GroupReInitMdkParityTest {
         }
 
     @Test
+    fun bothSidesKeepTheReInitLinkMdksBackupsCheck() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member()
+            classicalGroup(alice, bob)
+            val old = alice.manager.groupManager.getGroup(g)!!
+            val oldGroupId = old.groupId
+            val oldEpoch = old.epoch
+            committed(alice, listOf(bob))
+            val successor = assertNotNull(alice.manager.reInit.completeUpgrade(g))
+            val welcome =
+                alice.manager.reInit
+                    .pendingWelcomes()
+                    .single()
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcome.giftWrapEvent))
+            val newGroupId =
+                alice.manager.groupManager
+                    .getGroup(successor)!!
+                    .groupId
+            for (member in listOf(alice, bob)) {
+                val link =
+                    member.manager.reInit
+                        .reInitLinks()
+                        .single()
+                assertEquals(g, link.oldNostrGroupId)
+                assertEquals(successor, link.successorNostrGroupId)
+                assertContentEquals(oldGroupId, link.oldGroupId)
+                assertContentEquals(newGroupId, link.successorGroupId)
+                // MDK's `old_epoch`: the origin's `old_group_epoch`, the epoch the ReInit commit made.
+                assertEquals(oldEpoch + 1, link.oldGroupEpoch)
+                assertEquals(pq.id, link.ciphersuite)
+                val origin =
+                    GroupReInitV1.originIn(
+                        member.manager.groupManager
+                            .getGroup(successor)!!
+                            .view()
+                            .extensions,
+                    )!!
+                assertContentEquals(origin.primaryCreatorSignatureKey, link.primaryCreatorSignatureKey)
+                // In the store, so a restart keeps it.
+                assertEquals(1, member.stored().links.size)
+            }
+            // A link the store lacks (a layout-1 device) is read off the successor's origin.
+            bob.manager.reInit.store = InMemoryMarmotReInitStore().also { it.save(bob.stored().copy(links = emptyList()).encode()) }
+            bob.manager.reInit.restore()
+            assertEquals(
+                oldEpoch + 1,
+                bob.manager.reInit
+                    .reInitLinks()
+                    .single()
+                    .oldGroupEpoch,
+            )
+        }
+
+    /**
+     * Our own ReInit, for MDK to check (`marmot/tools/mdk-vector-gen/reinit`, the
+     * `verify-amethyst-reinit` bin): the 462, the 463s, the ReInit proposal and the successor's
+     * Epoch-1 tree, written to `build/amethyst-reinit.json` on every run. The checked-in copy beside
+     * the bin is refreshed from it (`marmot/tools/mdk-vector-gen/README.md`).
+     */
+    @OptIn(InternalMlsApi::class)
+    @Test
+    fun writesOurReInitForMdkToVerify() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member()
+            val carol = Member()
+            classicalGroup(alice, bob, carol)
+            val old = alice.manager.groupManager.getGroup(g)!!
+            val oldTree = old.exportTreeBytes()
+            val oldGroupId = old.groupId
+            val oldEpoch = old.epoch
+            val mark = bus.size
+            alice.manager.reInit.requestUpgrade(g)
+            bob.sync(mark)
+            carol.sync(mark)
+            alice.sync(mark + 1)
+            val upgrade = alice.manager.reInit.upgradeIn(g)!!
+            assertEquals(2, upgrade.offers.size)
+            assertTrue(alice.manager.reInit.commitUpgrade(g))
+            alice.settle()
+            val reinit =
+                alice.manager.groupManager
+                    .getGroup(g)!!
+                    .reInitPending!!
+            val successorId = assertNotNull(alice.manager.reInit.completeUpgrade(g))
+            val successor = alice.manager.groupManager.getGroup(successorId)!!
+
+            fun hex(b: ByteArray) = b.toHexKey()
+            val extensions = TlsWriter().also { w -> w.putOpaqueVarInt(TlsWriter().also { inner -> reinit.extensions.forEach { it.encodeTls(inner) } }.toByteArray()) }.toByteArray()
+            val json =
+                buildJsonObject {
+                    put("description", "A group ReInit from 0x0001 to 0x0020 run by marmot-kmp: Alice (admin) asks, Bob and Carol offer, Alice commits and creates the successor.")
+                    putJsonObject("predecessor") {
+                        put("group_id", hex(oldGroupId))
+                        put("epoch", oldEpoch)
+                        put("ciphersuite", old.cipherSuite.id)
+                        put("ratchet_tree", hex(oldTree))
+                    }
+                    putJsonObject("request") {
+                        put("sender_leaf_index", old.leafIndex)
+                        put("content", ReInitKeyPackageRequestV1(pq.id, upgrade.requestId).encode())
+                    }
+                    putJsonArray("offers") {
+                        upgrade.offers.forEach { o ->
+                            add(
+                                buildJsonObject {
+                                    put("sender_leaf_index", o.senderLeafIndex)
+                                    put("content", ReInitKeyPackageOfferV1(pq.id, o.senderLeafIndex.toLong(), o.sendingEpoch, o.keyPackage).encode())
+                                },
+                            )
+                        }
+                    }
+                    putJsonObject("reinit") {
+                        put("new_group_id", hex(reinit.groupId))
+                        put("version", reinit.version)
+                        put("ciphersuite", reinit.cipherSuite)
+                        put("extensions", hex(extensions))
+                    }
+                    putJsonObject("successor") {
+                        put("group_id", hex(successor.groupId))
+                        put("epoch", successor.epoch)
+                        put("ratchet_tree", hex(successor.exportTreeBytes()))
+                        put("creator_leaf_index", successor.leafIndex)
+                        put("nostr_group_id", successorId)
+                    }
+                }
+            val out = File("build/amethyst-reinit.json")
+            out.parentFile?.mkdirs()
+            out.writeText(prettyJson.encodeToString(JsonObject.serializer(), json) + "\n")
+            assertEquals(oldEpoch + 1, GroupReInitV1.originIn(successor.view().extensions)!!.oldGroupEpoch)
+        }
+
+    /** Layout 2, every field but the outbox (whose bytes are [DeviceGroupOutbox]'s own, frozen there), frozen. */
+    @Test
+    fun aLayoutTwoStoreIsFrozen() {
+        val state =
+            ReInitStoreState(
+                offers = listOf(ReInitOwnOffer("aa".repeat(32), 1, byteArrayOf(1, 2), 0x20, byteArrayOf(3), byteArrayOf(4), 1_800_000_000, listOf("bb".repeat(32)))),
+                upgrades =
+                    listOf(
+                        ReInitAdminUpgrade(
+                            "cc".repeat(32),
+                            "dd".repeat(32),
+                            0x20,
+                            1_700_000_000,
+                            listOf(ReInitReceivedOffer(2, "ee".repeat(32), byteArrayOf(5, 6), 1_800_000_000, sendingEpoch = 7)),
+                            byteArrayOf(8),
+                            byteArrayOf(9),
+                            byteArrayOf(10),
+                            byteArrayOf(11),
+                            "ff".repeat(32),
+                            ReInitAdminUpgrade.PHASE_SCHEDULED,
+                            dueAt = 1_700_000_100,
+                            requestEpoch = 7,
+                            commitEpoch = -1,
+                        ),
+                    ),
+                pendingWelcomes = listOf(ReInitPendingWelcome("01".repeat(32), "02".repeat(32), "{}", 444, 1_700_600_000)),
+                lineage = mapOf("03".repeat(32) to "04".repeat(32)),
+                predecessors = listOf(ReInitPredecessor("03".repeat(32), 1_700_000_200, 1_707_261_400, erased = true, dismissed = false)),
+                acceptedWelcomes = listOf("05".repeat(32)),
+                deferredWelcomes = listOf(ReInitDeferredWelcome("06".repeat(32), "{\"kind\":444}")),
+                owedAnswers = listOf(ReInitOwedAnswer("07".repeat(32), 0x20, "08".repeat(32), 1_700_000_060)),
+                links = listOf(ReInitLineageLink("03".repeat(32), "04".repeat(32), byteArrayOf(12, 13), byteArrayOf(14, 15), 8, 0x20, byteArrayOf(16))),
+            )
+        assertEquals(LAYOUT_TWO, state.encode().toHexKey())
+        val back = ReInitStoreState.decode(LAYOUT_TWO.hexToBytes())
+        assertEquals(LAYOUT_TWO, back.encode().toHexKey())
+        assertEquals(7, back.upgrades.single().requestEpoch)
+        assertEquals(1_700_000_060, back.owedAnswers.single().dueAt)
+        assertEquals(8, back.links.single().oldGroupEpoch)
+    }
+
+    @Test
     fun aLayoutOneStoreStillReads() {
         val v1 =
             "106d61726d6f742d7265696e69742d763100000001404061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000010201020020030304050106000000006b49d20000000001404062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262000000014040636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363634040646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464640020000000006553f1000000000100000002404065656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565020708000000006b49d2010109010a010b010c4040666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666660100000001404030313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031404030323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032027b7d01bc00000001404030333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033404030343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034"
@@ -487,6 +697,11 @@ class GroupReInitMdkParityTest {
         assertEquals("ff".repeat(32), again.upgrades.single().newNostrGroupId)
         assertEquals(-1, again.upgrades.single().requestEpoch)
         assertTrue(s.encode().decodeToString().contains(ReInitStoreState.FORMAT_V2))
+    }
+
+    private companion object {
+        const val LAYOUT_TWO =
+            "106d61726d6f742d7265696e69742d76320000000140406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000001020102002001030104000000006b49d20000000001404062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262000000014040636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363634040646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464640020000000006553f1000000000100000002404065656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565020506000000006b49d200000000000000000701080109010a010b40406666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666602000000006553f1640000000000000007ffffffffffffffff00000001404030313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031404030323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032303230323032027b7d01bc00000000655d18c00000000140403033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303340403034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303400000001404030333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033000000006553f1c80000000065c2bdd8010000000001404030353035303530353035303530353035303530353035303530353035303530353035303530353035303530353035303530353035303530353035303530353035000000014040303630363036303630363036303630363036303630363036303630363036303630363036303630363036303630363036303630363036303630363036303630360c7b226b696e64223a3434347d020100000000014040303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730370020404030383038303830383038303830383038303830383038303830383038303830383038303830383038303830383038303830383038303830383038303830383038000000006553f13c00000001404030333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033303330333033404030343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034020c0d020e0f000000000000000800200110"
     }
 
     private fun String.hexToBytes(): ByteArray = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
