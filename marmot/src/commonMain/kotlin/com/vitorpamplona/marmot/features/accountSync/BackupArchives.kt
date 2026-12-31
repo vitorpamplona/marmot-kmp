@@ -190,8 +190,84 @@ data class IndexChat(
 )
 
 /**
+ * One MLS `ReInit` of a chat (`History bundles`, "lineage"): the group it replaced and the group that
+ * replaced it (MLS group ids, hex), the replaced group's last epoch and the new ciphersuite. Members
+ * in this order: `{"predecessor":…,"successor":…,"old_epoch":e,"ciphersuite":n}`.
+ */
+data class ReInitLink(
+    val predecessor: HexKey,
+    val successor: HexKey,
+    val oldEpoch: Long,
+    val ciphersuite: Int,
+) {
+    fun isWellFormed() = HistoryBundles.isChat(predecessor) && HistoryBundles.isChat(successor) && predecessor != successor && oldEpoch in 0..HistoryBundles.MAX_NUMBER && ciphersuite in 0..0xFFFF
+
+    internal fun toJson(): JsonObject =
+        buildJsonObject {
+            put("predecessor", predecessor)
+            put("successor", successor)
+            put("old_epoch", oldEpoch)
+            put("ciphersuite", ciphersuite)
+        }
+
+    companion object {
+        internal fun parse(e: JsonElement?): ReInitLink? {
+            val o = e as? JsonObject ?: return null
+            if (o.keys != setOf("predecessor", "successor", "old_epoch", "ciphersuite")) return null
+            val suite = HistoryBundles.number(o["ciphersuite"])?.takeIf { it <= 0xFFFF } ?: return null
+            return ReInitLink(o.str("predecessor") ?: return null, o.str("successor") ?: return null, HistoryBundles.number(o["old_epoch"]) ?: return null, suite.toInt())
+                .takeIf { it.isWellFormed() }
+        }
+
+        /** Whether [links] are well-formed chains of `ReInit`s: no group replaced twice or replacing two, and no cycle. */
+        fun formChains(links: List<ReInitLink>): Boolean {
+            val successors = HashMap<HexKey, HexKey>()
+            val replaced = HashSet<HexKey>()
+            for (l in links) {
+                if (!l.isWellFormed() || successors.put(l.predecessor, l.successor) != null || !replaced.add(l.successor)) return false
+            }
+            // Each group replaces and is replaced at most once: walking from the chains' first groups
+            // reaches every link only when no link lies on a cycle.
+            var reached = 0
+            for (first in successors.keys.filter { it !in replaced }) {
+                var at = first
+                while (true) {
+                    at = successors[at] ?: break
+                    reached++
+                }
+            }
+            return reached == links.size
+        }
+
+        /**
+         * The `ReInit`s of [links] from the chat [chat] on, oldest first, ending at the first chat
+         * [isMember] holds, with that chat; null when no such chat follows (MDK `lineage_to_member`).
+         */
+        suspend fun pathToMember(
+            links: List<ReInitLink>,
+            chat: HexKey,
+            isMember: suspend (HexKey) -> Boolean,
+        ): Pair<HexKey, List<ReInitLink>>? {
+            val path = ArrayList<ReInitLink>()
+            var at = chat
+            while (true) {
+                val link = links.firstOrNull { it.predecessor == at } ?: return null
+                // Links from two sources can close a cycle neither has alone.
+                if (path.size == links.size) return null
+                path.add(link)
+                if (isMember(link.successor)) return link.successor to path
+                at = link.successor
+            }
+        }
+    }
+}
+
+/**
  * A backup's index (`Backup archives`, "Index"): readable by anyone holding the recovery key's public
- * half. Blob numbers run from 0 over every chat's blobs in index order ([numbered]).
+ * half. Blob numbers run from 0 over every chat's blobs in index order ([numbered]). An index is
+ * `v: 2` when it carries [lineage], the `ReInit`s between the chats it holds (MDK 0.24, mdk#3976),
+ * so a reader that holds only a newer group restores the older groups' history into it; `v: 1`
+ * otherwise.
  */
 data class BackupIndex(
     val writtenAt: Long,
@@ -199,6 +275,7 @@ data class BackupIndex(
     val writer: HexKey,
     val smallState: BlobLocator?,
     val chats: List<IndexChat>,
+    val lineage: List<ReInitLink> = emptyList(),
 ) {
     /** Every bundle blob with its global number and its chat. */
     fun numbered(): List<Triple<Int, IndexChat, IndexBlob>> {
@@ -211,7 +288,7 @@ data class BackupIndex(
 
     fun encode(): String =
         buildJsonObject {
-            put("v", 1)
+            put("v", if (lineage.isEmpty()) 1 else 2)
             put("written_at", writtenAt)
             put("writer", writer)
             smallState?.let { put("small_state", it.toJson()) }
@@ -226,20 +303,27 @@ data class BackupIndex(
                     },
                 ),
             )
+            if (lineage.isNotEmpty()) put("lineage", JsonArray(lineage.map { it.toJson() }))
         }.toString()
 
     companion object {
         /**
          * The index in [text], or null when anything breaks the encoding: a missing, extra or repeated
          * member, a value out of range, a chat named twice or with no blobs, a stretch whose `from` is
-         * after its `to`. Whitespace and member order are not checked.
+         * after its `to`, a `lineage` on a `v: 1` index, missing from a `v: 2` one, empty, or not
+         * chains of `ReInit`s. Whitespace and member order are not checked.
          */
         fun decode(text: String): BackupIndex? =
             runCatching {
                 val o = BackupArchives.parseObject(text) ?: return null
                 val required = setOf("v", "written_at", "writer", "chats")
-                if (!o.keys.containsAll(required) || !(o.keys - required).all { it == "small_state" }) return null
-                if (HistoryBundles.number(o["v"]) != 1L) return null
+                if (!o.keys.containsAll(required) || !(o.keys - required).all { it == "small_state" || it == "lineage" }) return null
+                val lineage =
+                    when (HistoryBundles.number(o["v"])) {
+                        1L -> if ("lineage" in o) return null else emptyList()
+                        2L -> (o["lineage"] as? JsonArray ?: return null).map { ReInitLink.parse(it) ?: return null }.takeIf { it.isNotEmpty() && ReInitLink.formChains(it) } ?: return null
+                        else -> return null
+                    }
                 val writtenAt = HistoryBundles.number(o["written_at"]) ?: return null
                 val writer = o.str("writer")?.takeIf { HistoryBundles.isHex(it, 32) } ?: return null
                 val smallState = if ("small_state" in o) BlobLocator.parse(o["small_state"])?.takeIf { it.isWellFormed() } ?: return null else null
@@ -253,7 +337,7 @@ data class BackupIndex(
                         if (blobs.isEmpty()) return null
                         IndexChat(chat, blobs)
                     }
-                BackupIndex(writtenAt, writer, smallState, chats)
+                BackupIndex(writtenAt, writer, smallState, chats, lineage)
             }.getOrNull()
     }
 }
@@ -461,6 +545,29 @@ object BackupArchives {
     internal fun parseObject(text: String): JsonObject? {
         if (HistoryBundles.hasDuplicateMembers(text)) return null
         return json.parseToJsonElement(text) as? JsonObject
+    }
+
+    /**
+     * [raw] as a backup names a Blossom server: in the WHATWG URL serialization MDK checks a locator
+     * against (`blossom_server_is_valid`), so a bare host ends in `/` (`https://cdn.example/`), the
+     * scheme and host are lower case and a default port is dropped; a path stays as it is. Null for
+     * no `http(s)` URL a backup may name (credentials, a query or a fragment).
+     */
+    fun normalizeServer(raw: String): String? {
+        val s = raw.trim()
+        val schemeEnd = s.indexOf("://")
+        if (schemeEnd <= 0) return null
+        val scheme = s.substring(0, schemeEnd).lowercase()
+        if (scheme != "https" && scheme != "http") return null
+        if ('?' in s || '#' in s) return null
+        val rest = s.substring(schemeEnd + 3)
+        val slash = rest.indexOf('/')
+        val authority = (if (slash < 0) rest else rest.substring(0, slash)).lowercase()
+        val path = if (slash < 0) "/" else rest.substring(slash)
+        if (authority.isEmpty() || '@' in authority) return null
+        val host = authority.removeSuffix(if (scheme == "https") ":443" else ":80")
+        if (host.isEmpty() || host.startsWith(":")) return null
+        return "$scheme://$host$path"
     }
 
     internal fun base64(s: String): ByteArray? = runCatching { Base64.decode(s) }.getOrNull()?.takeIf { it.isNotEmpty() && Base64.encode(it) == s }

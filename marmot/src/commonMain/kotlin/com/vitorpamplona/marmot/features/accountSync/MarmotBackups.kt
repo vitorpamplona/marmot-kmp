@@ -97,6 +97,27 @@ interface BackupHost {
         chat: HexKey,
         bundle: HistoryBundles.Parsed,
     ): Boolean
+
+    /**
+     * The MLS `ReInit`s this device holds between chats (MDK's continuity edges), oldest group first
+     * along each chain. A backup lists those between the chats it holds; a restore follows them, and
+     * then the index's own for groups this device holds no link of, from an archived chat this device
+     * does not belong to into the chat that replaced it. None by default.
+     */
+    suspend fun reInitLinks(): List<ReInitLink> = emptyList()
+
+    /**
+     * Imports a restored bundle of the chat [lineage] starts from into [chat], the chat it ends at
+     * (oldest link first), checking membership again; true when it was imported. The host refuses
+     * it unless the last link is the `ReInit` [chat]'s group was created by (its predecessor and that
+     * group's last epoch), and links each predecessor it does not hold into [chat]'s conversation.
+     * An empty [lineage] is [importBundle]; a host that cannot check a `ReInit` refuses the rest.
+     */
+    suspend fun importBundle(
+        chat: HexKey,
+        bundle: HistoryBundles.Parsed,
+        lineage: List<ReInitLink>,
+    ): Boolean = if (lineage.isEmpty()) importBundle(chat, bundle) else false
 }
 
 /** Where backups stand for this device, as the account entry of the selected roster (or the kept key) holds them now. */
@@ -386,7 +407,7 @@ class MarmotBackups(
                     Log.w(TAG, "a backup blob did not upload", e)
                     null
                 }
-            val locator = server?.let { BlobLocator.of(bytes, it.trimEnd('/')) }?.takeIf { it.isWellFormed() } ?: return null
+            val locator = server?.let { BackupArchives.normalizeServer(it) }?.let { BlobLocator.of(bytes, it) }?.takeIf { it.isWellFormed() } ?: return null
             uploaded.add(locator)
             ledger = ledger.copy(pending = BackupLedger.Pending(key.encoded, id.toHexKey(), now, null, uploaded.toList()))
             ledgerStore.save(ledger)
@@ -411,7 +432,15 @@ class MarmotBackups(
                 BackupArchives.sealSmallState(keys, host.smallStateItems())?.let { sealed ->
                     upload(sealed) ?: return abandoned(ledger, keySha, uploaded, now, persist)
                 }
-            val index = BackupIndex(now, writer, smallState, chats)
+            // `lineage`: the ReInits whose groups are both among the chats backed up (MDK `backup_lineage`).
+            val held = chats.mapTo(HashSet()) { it.chat }
+            val lineage =
+                host
+                    .reInitLinks()
+                    .filter { it.predecessor in held && it.successor in held && it.isWellFormed() }
+                    .takeIf { ReInitLink.formChains(it) }
+                    .orEmpty()
+            val index = BackupIndex(now, writer, smallState, chats, lineage)
             if (chats.isEmpty() && smallState == null) {
                 persist(ledger)
                 return Built(BackupLedger.Pending(key.encoded, id.toHexKey(), now, null, uploaded), index, uploaded)
@@ -556,9 +585,13 @@ class MarmotBackups(
     /**
      * `Restoring history from backups`: derives the key [words] select (24 words v2, 12 words v1),
      * reads the pointer under it and imports, newest backup first and each one's blobs in index order,
-     * the history of every chat this device belongs to through its own leaf. Small state is not
-     * applied; nothing is marked read; the words and every key they open are wiped before it returns.
-     * [progress] hears each blob as it is done.
+     * the history of every chat this device belongs to through its own leaf, and of every chat an
+     * MLS `ReInit` replaced with one it belongs to, through the `ReInit`s this device holds and then
+     * the index's `lineage` (MDK `accept_restore_head`). A blob whose every event expired by [now] is
+     * not fetched. Small state is not applied, as in MDK 0.24.0, whose restore leaves the optional
+     * small-state blob unused: the archive's preferences are older than this device's, which the
+     * account-sync small-state merge, not a restore, keeps. Nothing is marked read; the words and
+     * every key they open are wiped before it returns. [progress] hears each blob as it is done.
      */
     suspend fun restore(
         words: List<String>,
@@ -589,22 +622,40 @@ class MarmotBackups(
                 }
                 val total = opened.sumOf { it.first.numbered().size }
                 var done = 0
+                val heldLinks = host.reInitLinks()
                 for ((index, keys) in opened) {
+                    // A group this device already linked restores through its own link, whatever the index says.
+                    val links = heldLinks + index.lineage.filter { link -> heldLinks.none { it.predecessor == link.predecessor } }
+                    val targets = HashMap<HexKey, Pair<HexKey, List<ReInitLink>>?>()
+                    for (chat in index.chats) {
+                        targets[chat.chat] =
+                            if (host.belongsTo(chat.chat)) {
+                                chat.chat to emptyList()
+                            } else {
+                                ReInitLink.pathToMember(links, chat.chat) { host.belongsTo(it) }
+                            }
+                    }
                     for ((n, chat, blob) in index.numbered()) {
                         done++
-                        if (!host.belongsTo(chat.chat)) {
+                        val target = targets[chat.chat]
+                        if (target == null) {
                             skipped.add(chat.chat)
                             progress(done, total)
                             continue
                         }
+                        if (blob.expires != null && blob.expires <= now) {
+                            progress(done, total)
+                            continue
+                        }
+                        val (into, lineage) = target
                         val bytes = fetchBlob(blob.locator)
                         val bundle = bytes?.let { BackupArchives.openBundle(keys, n, chat, blob, it, now) }
                         if (bundle == null) {
                             failed++
-                        } else if (host.importBundle(chat.chat, bundle)) {
+                        } else if (host.importBundle(into, bundle, lineage)) {
                             imported++
                             restored.add(chat.chat)
-                        } else if (!host.belongsTo(chat.chat)) {
+                        } else if (!host.belongsTo(into)) {
                             skipped.add(chat.chat)
                         } else {
                             failed++

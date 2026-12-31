@@ -182,4 +182,44 @@ class BackupArchiveTest {
         assertEquals(BackupLedger(), BackupLedger.decode(BackupLedger().encode()))
         assertEquals("01" + "00".repeat(12), BackupLedger().encode().toHexKey())
     }
+
+    @Test
+    fun anIndexWithLineageIsV2AndItsLinksMustFormChains() {
+        val old = "a1".repeat(16)
+        val link = ReInitLink(old, chat, 4, 0x0020)
+        val blobs = listOf(IndexChat(old, listOf(IndexBlob(position(1), position(2), null, locator(4)))), IndexChat(chat, listOf(IndexBlob(position(3), position(4), null, locator(5)))))
+        val v2 = BackupIndex(1, "11".repeat(32), null, blobs, listOf(link)).encode()
+        assertTrue(v2.startsWith("{\"v\":2,"))
+        assertTrue(v2.endsWith(",\"lineage\":[{\"predecessor\":\"$old\",\"successor\":\"$chat\",\"old_epoch\":4,\"ciphersuite\":32}]}"))
+        assertEquals(listOf(link), BackupIndex.decode(v2)?.lineage)
+        // A v1 index carries no lineage, a v2 one always does.
+        assertNull(BackupIndex.decode(v2.replace("\"v\":2", "\"v\":1")))
+        val v1 = BackupIndex(1, "11".repeat(32), null, blobs).encode()
+        assertTrue(v1.startsWith("{\"v\":1,") && "lineage" !in v1)
+        assertNull(BackupIndex.decode(v1.replace("\"v\":1", "\"v\":2")))
+        assertNull(BackupIndex.decode(v2.substringBefore(",\"lineage\"") + ",\"lineage\":[]}"))
+        // No group replaced twice, none replacing two, no cycle, no link from a chat to itself.
+        val other = "b2".repeat(16)
+        assertTrue(ReInitLink.formChains(listOf(link, ReInitLink(chat, other, 7, 1))))
+        assertTrue(!ReInitLink.formChains(listOf(link, ReInitLink(old, other, 4, 1))))
+        assertTrue(!ReInitLink.formChains(listOf(link, ReInitLink(other, chat, 4, 1))))
+        assertTrue(!ReInitLink.formChains(listOf(link, ReInitLink(chat, old, 9, 1))))
+        assertTrue(!ReInitLink.formChains(listOf(ReInitLink(chat, chat, 1, 1))))
+        assertNull(BackupIndex.decode(v2.replace("\"successor\":\"$chat\"", "\"successor\":\"$old\"")))
+        assertNull(BackupIndex.decode(v2.replace("\"ciphersuite\":32", "\"ciphersuite\":65536")))
+        assertNull(BackupIndex.decode(v2.replace("\"ciphersuite\":32", "\"ciphersuite\":32,\"x\":1")))
+    }
+
+    @Test
+    fun aBackupNamesItsBlossomServerAsMdkChecksIt() {
+        // MDK refuses a locator whose server is not in WHATWG form, and a pointer with one whole.
+        assertEquals("https://blossom.example/", BackupArchives.normalizeServer("https://blossom.example"))
+        assertEquals("https://blossom.example/", BackupArchives.normalizeServer("https://blossom.example/"))
+        assertEquals("https://cdn.example/media", BackupArchives.normalizeServer("HTTPS://CDN.Example:443/media"))
+        assertEquals("http://127.0.0.1:3000/", BackupArchives.normalizeServer("http://127.0.0.1:3000"))
+        assertNull(BackupArchives.normalizeServer("ftp://blossom.example"))
+        assertNull(BackupArchives.normalizeServer("https://user@blossom.example"))
+        assertNull(BackupArchives.normalizeServer("https://blossom.example/?a=1"))
+        assertEquals("https://blossom.example/" + "ab".repeat(32), BlobLocator("ab".repeat(32), 1, "https://blossom.example/").url())
+    }
 }
