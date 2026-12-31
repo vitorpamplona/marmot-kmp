@@ -108,7 +108,7 @@ data class BlobLocator(
     val size: Long,
     val server: String,
 ) {
-    fun isWellFormed(maxSize: Long = BackupArchives.MAX_BLOB_BYTES): Boolean = HistoryBundles.isHex(sha256, 32) && size in 1..maxSize && HistoryDelivery.isServerUrl(server)
+    fun isWellFormed(maxSize: Long = BackupArchives.MAX_BLOB_BYTES): Boolean = HistoryBundles.isHex(sha256, 32) && size in 1..maxSize && HistoryDelivery.normalizeServer(server) != null
 
     /** Whether [bytes] are the blob this names, by length and hash. */
     fun names(bytes: ByteArray): Boolean = bytes.size.toLong() == size && sha256(bytes).toHexKey() == sha256

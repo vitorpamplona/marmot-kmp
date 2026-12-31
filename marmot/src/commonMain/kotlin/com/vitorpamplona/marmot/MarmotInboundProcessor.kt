@@ -836,7 +836,7 @@ class MarmotInboundProcessor(
      * ours — the caller then falls back to the Nostr "e" tag hint, and reports
      * the failure if that misses too.
      */
-    private suspend fun findBundleForWelcome(welcomeBytes: ByteArray): KeyPackageBundle? {
+    internal suspend fun findBundleForWelcome(welcomeBytes: ByteArray): KeyPackageBundle? {
         val welcome =
             try {
                 val mlsMessage = MlsMessage.decodeTls(TlsReader(welcomeBytes))

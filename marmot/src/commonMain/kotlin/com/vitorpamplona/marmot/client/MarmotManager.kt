@@ -116,6 +116,7 @@ import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.mls.tree.LeafNode
+import com.vitorpamplona.mls.tree.LeafNodeSource
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.PublishedKeyPackage
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
@@ -757,7 +758,41 @@ class MarmotManager(
         // inboundProcessor, so senders that omit the h-tag are handled transparently.
         val result = inboundProcessor.processWelcome(welcomeEvent, hintNostrGroupId)
         afterWelcome(result)
+        // Another device's delivery of a Welcome into a chat this one already holds (MDK
+        // `joined_welcome_names_another_key_package`): it names a KeyPackage this device never held.
+        if (result is WelcomeResult.AlreadyJoined) {
+            val named = welcomeEvent.keyPackageEventId()
+            if (named != null && keyPackageRotationManager.findBundleByEventId(named) == null && !namesOwnKeyPackage(welcomeEvent)) welcomeNotAddressedToThisDevice()
+        }
         return result
+    }
+
+    /** Whether one of [welcomeEvent]'s secrets is for a KeyPackage this device holds the private half of. */
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun namesOwnKeyPackage(welcomeEvent: WelcomeEvent): Boolean =
+        try {
+            inboundProcessor.findBundleForWelcome(Base64.decode(welcomeEvent.welcomeBase64())) != null
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+
+    /**
+     * Called, outside any lock of this manager, for every Welcome delivery that names a KeyPackage
+     * of this account this device never held: one meant for another of its devices, perhaps a new
+     * sign-in (MDK nudges its sign-in check on it, mdk#2628). A hint only: a front end brings its
+     * next sign-in check forward ([com.vitorpamplona.marmot.features.deviceGroup.SignInCheckSchedule.nudge]),
+     * never treats it as evidence. Must not block or call back into this manager.
+     */
+    @Volatile
+    var onWelcomeNotAddressedToThisDevice: (() -> Unit)? = null
+
+    internal fun welcomeNotAddressedToThisDevice() {
+        try {
+            onWelcomeNotAddressedToThisDevice?.invoke()
+        } catch (e: Exception) {
+            Log.w("MarmotManager", "the not-addressed Welcome hook threw", e)
+        }
     }
 
     /**
@@ -2532,7 +2567,10 @@ class MarmotManager(
             epochAdmins.remove(nostrGroupId)
             moderationVerdicts.remove(nostrGroupId)
         }
-        staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
+        staleLeafLock.withLock {
+            staleLeafDeadlines.remove(nostrGroupId)
+            postJoinDeadlines.remove(nostrGroupId)
+        }
         peerPqKeyPins?.forgetGroup(nostrGroupId)
         try {
             messageStore?.delete(nostrGroupId)
@@ -5020,6 +5058,15 @@ class MarmotManager(
     /** Group → when this client replaces its stale leaf there, Unix seconds. */
     private val staleLeafDeadlines = mutableMapOf<HexKey, Long>()
 
+    /** Group → when this client replaces its leaf there that is still the one its Add installed ([ownLeavesUnusedSinceJoin]). Memory only. */
+    private val postJoinDeadlines = mutableMapOf<HexKey, Long>()
+
+    /** MDK's post-join contention jitter: 30 s, or 3 s a member above 10 members, at most 15 minutes. */
+    private fun postJoinRotationWindowSecs(groupId: HexKey): Long {
+        val members = groupManager.getGroup(groupId)?.view()?.let { v -> (0 until v.leafCount).count { v.leafNode(it) != null } } ?: 0
+        return if (members > POST_JOIN_JITTER_SCALE_THRESHOLD) minOf(members * POST_JOIN_JITTER_PER_MEMBER_SECS, POST_JOIN_JITTER_SCALED_MAX_SECS) else POST_JOIN_ROTATION_WINDOW_SECS
+    }
+
     /** Group → when this client replaces its leaf there that carries an earlier `0x8011` key. */
     private val pqKeyChangeDeadlines = mutableMapOf<HexKey, Long>()
 
@@ -5086,19 +5133,24 @@ class MarmotManager(
         } catch (e: AccountPqSeedUnavailableException) {
             Log.w("MarmotManager", "Leaves not checked for post-quantum proofs: ${e.message}", e)
         }
+        val unusedSinceJoin = ownLeavesUnusedSinceJoin()
         staleLeafLock.withLock {
             for (groupId in groupManager.activeGroupIds()) {
                 // A reinitialized group takes no Commit (RFC 9420 section 11.2): nothing to refresh there.
-                if (isReInitialized(groupId) || (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId))) {
+                if (isReInitialized(groupId) || (groupId !in unusedSinceJoin && groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId))) {
                     staleLeafDeadlines.remove(groupId)
                     pqKeyChangeDeadlines.remove(groupId)
+                    postJoinDeadlines.remove(groupId)
                     continue
                 }
                 // A leaf carrying a lost or replaced key (a seed taken from the linking device, kind 478)
                 // goes after a short random delay, MDK's self-update jitter, so the devices of a group do
-                // not all commit at once; a leaf that only lacks a component waits its longer window.
+                // not all commit at once; a leaf that only lacks a component waits its longer window. A
+                // leaf still the one its Add installed goes after MDK's post-join contention jitter.
                 val deadline =
-                    if (ownLeafPqKeyChanged(groupId)) {
+                    if (groupId in unusedSinceJoin) {
+                        postJoinDeadlines.getOrPut(groupId) { now + random.nextLong(0, postJoinRotationWindowSecs(groupId) + 1) }
+                    } else if (ownLeafPqKeyChanged(groupId)) {
                         pqKeyChangeDeadlines.getOrPut(groupId) { now + random.nextLong(0, pqKeyChangeRefreshWindowSecs.coerceAtLeast(0) + 1) }
                     } else {
                         staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
@@ -5108,13 +5160,14 @@ class MarmotManager(
         }
         val refreshed = mutableListOf<HexKey>()
         for (groupId in due) {
-            if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId)) continue
+            if (groupId !in unusedSinceJoin && groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId) && !groupManager.ownLeafCarriesReInitProof(groupId)) continue
             try {
                 val proof = if (ownLeafPqStale(groupId)) ownLeafProofV3IfStale(groupId) else null
                 commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId, proof) }
                 staleLeafLock.withLock {
                     staleLeafDeadlines.remove(groupId)
                     pqKeyChangeDeadlines.remove(groupId)
+                    postJoinDeadlines.remove(groupId)
                 }
                 refreshed.add(groupId)
             } catch (e: Exception) {
@@ -5125,6 +5178,28 @@ class MarmotManager(
             }
         }
         return refreshed
+    }
+
+    /**
+     * The chats where this device's own leaf is still the one an Add installed from its KeyPackage
+     * (`leaf_node_source` `key_package`), while it trusts a device group and the chat requires
+     * `0x800d`. Its siblings read such a leaf as an Add this device never opened and, once its
+     * KeyPackage expired, retire it (`fillMissingChats`, MDK `sibling_chat_gaps.rs`, mdk#3042); MDK
+     * itself rotates its leaf after every join (its `PostJoin` maintenance), so this does the same
+     * through [refreshStaleLeaves]. The device group's own leaf is rotated by its own first Commit.
+     */
+    private suspend fun ownLeavesUnusedSinceJoin(): Set<HexKey> {
+        val dg = deviceGroups ?: return emptySet()
+        val t = dg.trust()
+        if (!t.trustsDeviceGroup || t.unlinked) return emptySet()
+        val out = HashSet<HexKey>()
+        for (groupId in groupManager.activeGroupIds()) {
+            if (dg.isOwnDeviceGroup(groupId)) continue
+            val view = groupManager.getGroup(groupId)?.view() ?: continue
+            if (!AccountDevicesV1.isRequired(view.extensions)) continue
+            if (view.leafNode(view.myLeafIndex)?.leafNodeSource == LeafNodeSource.KEY_PACKAGE) out.add(groupId)
+        }
+        return out
     }
 
     /**
@@ -5303,6 +5378,14 @@ class MarmotManager(
          * `app-components/README.md` asks for "at least several hours".
          */
         const val LEAF_REFRESH_WINDOW_SECS: Long = 12L * 60 * 60
+
+        /** MDK `POST_JOIN_CONTENTION_JITTER_MAX_MS`: the window a post-join leaf rotation is delayed into in a small group. */
+        const val POST_JOIN_ROTATION_WINDOW_SECS: Long = 30L
+
+        /** MDK `POST_JOIN_JITTER_SCALE_THRESHOLD`, `POST_JOIN_JITTER_PER_MEMBER_MS`, `POST_JOIN_JITTER_SCALED_MAX_MS`. */
+        private const val POST_JOIN_JITTER_SCALE_THRESHOLD = 10
+        private const val POST_JOIN_JITTER_PER_MEMBER_SECS = 3L
+        private const val POST_JOIN_JITTER_SCALED_MAX_SECS = 15L * 60
 
         /** [pqKeyChangeRefreshWindowSecs]'s default: MDK's `POST_JOIN_CONTENTION_JITTER_MAX_MS`, 15 minutes. */
         const val PQ_KEY_CHANGE_REFRESH_WINDOW_SECS: Long = 15L * 60

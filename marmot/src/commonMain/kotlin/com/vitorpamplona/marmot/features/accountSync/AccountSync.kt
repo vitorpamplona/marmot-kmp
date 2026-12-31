@@ -250,9 +250,14 @@ object SmallStateMessages {
  * What a device holds of its account's small state: the winning value of every item, the invitation
  * generation of each local copy, and the broadcast clock.
  *
- * Persisted format (API): [encode] / [decode], version 1: `uint8 version; opaque item_json<V>
+ * Persisted format (API): [encode] / [decode]. Version 1: `uint8 version = 1; opaque item_json<V>
  * items<V>; Generation generations<V>; uint64 last_broadcast; uint64 last_request_answered`, where
- * `Generation = opaque chat<V>; opaque generation[32]`.
+ * `Generation = opaque chat<V>; opaque generation[32]`. Version 2 (written now) adds, after those,
+ * what MDK keeps of its last broadcast (`small_state_sync`, `small_state_broadcast_devices`): `uint8
+ * flags` (0x01 answer owed, 0x02 start broadcast owed, 0x04 tip known, 0x08 made-for known, 0x10
+ * reached known); `uint64 tip` (0 unless known); `Device made_for<V>; Device reached<V>; opaque
+ * in_flight<V>` (the 32-byte ids of the broadcast's events no relay took yet, concatenated), with
+ * `Device = opaque slot[32]; uint64 linked_at`. A version 1 record reads as nothing known.
  */
 data class AccountSyncState(
     val items: List<SmallStateItem> = emptyList(),
@@ -260,6 +265,18 @@ data class AccountSyncState(
     val generations: Map<HexKey, HexKey> = emptyMap(),
     val lastBroadcast: Long = 0,
     val lastRequestAnswered: Long = 0,
+    /** The device group's epoch when the last broadcast was made; null when not known. */
+    val broadcastTip: Long? = null,
+    /** The devices (slot to `linked_at`) the last broadcast was made for; null when not known. */
+    val broadcastFor: Map<HexKey, Long>? = null,
+    /** The devices a relay took the last broadcast for (every event of it acknowledged); null when not known. */
+    val broadcastReached: Map<HexKey, Long>? = null,
+    /** Event ids of the last broadcast that no relay took yet. */
+    val broadcastInFlight: Set<HexKey> = emptySet(),
+    /** A sibling's broadcast request came within the hour of the last answer: answered once the hour is over (MDK `answer_owed`). */
+    val broadcastAnswerOwed: Boolean = false,
+    /** A start broadcast (with its request) waits for this device's tag or room in the outbox (MDK `request_owed`). */
+    val startBroadcastOwed: Boolean = false,
 ) {
     fun held(key: String): SmallStateItem? = items.firstOrNull { it.key == key }
 
@@ -272,7 +289,7 @@ data class AccountSyncState(
 
     fun encode(): ByteArray {
         val w = TlsWriter()
-        w.putUint8(1)
+        w.putUint8(VERSION)
         w.putOpaqueVarInt(TlsWriter().also { a -> items.forEach { a.putOpaqueVarInt(it.toJson().encodeToByteArray()) } }.toByteArray())
         w.putOpaqueVarInt(
             TlsWriter()
@@ -285,13 +302,44 @@ data class AccountSyncState(
         )
         w.putUint64(lastBroadcast)
         w.putUint64(lastRequestAnswered)
+        var flags = 0
+        if (broadcastAnswerOwed) flags = flags or FLAG_ANSWER_OWED
+        if (startBroadcastOwed) flags = flags or FLAG_START_OWED
+        if (broadcastTip != null) flags = flags or FLAG_TIP
+        if (broadcastFor != null) flags = flags or FLAG_MADE_FOR
+        if (broadcastReached != null) flags = flags or FLAG_REACHED
+        w.putUint8(flags)
+        w.putUint64(broadcastTip ?: 0)
+        w.putOpaqueVarInt(devices(broadcastFor.orEmpty()))
+        w.putOpaqueVarInt(devices(broadcastReached.orEmpty()))
+        w.putOpaqueVarInt(TlsWriter().also { a -> broadcastInFlight.sorted().forEach { a.putBytes(it.hexToByteArray()) } }.toByteArray())
         return w.toByteArray()
     }
 
+    private fun devices(map: Map<HexKey, Long>): ByteArray =
+        TlsWriter()
+            .also { a ->
+                map.entries.sortedBy { it.key }.forEach { (slot, linkedAt) ->
+                    a.putBytes(slot.hexToByteArray())
+                    a.putUint64(linkedAt)
+                }
+            }.toByteArray()
+
     companion object {
+        /** The version [encode] writes. */
+        const val VERSION = 2
+
+        private const val FLAG_ANSWER_OWED = 0x01
+        private const val FLAG_START_OWED = 0x02
+        private const val FLAG_TIP = 0x04
+        private const val FLAG_MADE_FOR = 0x08
+        private const val FLAG_REACHED = 0x10
+        private const val KNOWN_FLAGS = 0x1f
+
         fun decode(bytes: ByteArray): AccountSyncState {
             val r = TlsReader(bytes)
-            require(r.readUint8() == 1) { "unknown account-sync state version" }
+            val version = r.readUint8()
+            require(version == 1 || version == 2) { "unknown account-sync state version" }
             val ir = TlsReader(r.readOpaqueVarInt())
             val items = ArrayList<SmallStateItem>()
             while (ir.hasRemaining) {
@@ -303,8 +351,38 @@ data class AccountSyncState(
             while (gr.hasRemaining) gens[gr.readOpaqueVarInt().toHexKey()] = gr.readBytes(32).toHexKey()
             val last = r.readUint64()
             val answered = r.readUint64()
+            if (version == 1) {
+                require(!r.hasRemaining) { "account-sync state has trailing bytes" }
+                return AccountSyncState(items, gens, last, answered)
+            }
+            val flags = r.readUint8()
+            require(flags and KNOWN_FLAGS.inv() == 0) { "unknown account-sync state flags" }
+            val tip = r.readUint64()
+            val madeFor = readDevices(r.readOpaqueVarInt())
+            val reached = readDevices(r.readOpaqueVarInt())
+            val fr = TlsReader(r.readOpaqueVarInt())
+            val inFlight = LinkedHashSet<HexKey>()
+            while (fr.hasRemaining) inFlight.add(fr.readBytes(32).toHexKey())
             require(!r.hasRemaining) { "account-sync state has trailing bytes" }
-            return AccountSyncState(items, gens, last, answered)
+            return AccountSyncState(
+                items,
+                gens,
+                last,
+                answered,
+                broadcastTip = tip.takeIf { flags and FLAG_TIP != 0 },
+                broadcastFor = madeFor.takeIf { flags and FLAG_MADE_FOR != 0 },
+                broadcastReached = reached.takeIf { flags and FLAG_REACHED != 0 },
+                broadcastInFlight = inFlight,
+                broadcastAnswerOwed = flags and FLAG_ANSWER_OWED != 0,
+                startBroadcastOwed = flags and FLAG_START_OWED != 0,
+            )
+        }
+
+        private fun readDevices(bytes: ByteArray): Map<HexKey, Long> {
+            val r = TlsReader(bytes)
+            val out = LinkedHashMap<HexKey, Long>()
+            while (r.hasRemaining) out[r.readBytes(32).toHexKey()] = r.readUint64()
+            return out
         }
     }
 }

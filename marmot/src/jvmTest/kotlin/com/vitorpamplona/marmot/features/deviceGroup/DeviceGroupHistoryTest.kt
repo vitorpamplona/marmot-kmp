@@ -477,9 +477,11 @@ class DeviceGroupHistoryTest {
         assertNull(HistoryDelivery.open(receiver.privateKey, from, from, chat, parsed.sealed), "bound to its receiver")
         assertNull(HistoryDelivery.parse(delivery.content().replace(",\"to\"", ", \"to\"")), "whitespace drops it")
         assertNull(HistoryDelivery.parse(delivery.content().replace("\"v\":1", "\"v\":2")))
-        val blossom = HistoryDelivery(from, to, chat, sealed, null, listOf("https://blossom.invalid"))
-        assertEquals(listOf("https://blossom.invalid"), HistoryDelivery.parse(blossom.content())?.blossom)
-        assertNull(HistoryDelivery.parse(blossom.content().replace("https://blossom.invalid", "https://blossom.invalid?x=1")))
+        // MDK names a server only in its WHATWG form, with the trailing slash.
+        assertFailsWith<IllegalArgumentException> { HistoryDelivery(from, to, chat, sealed, null, listOf("https://blossom.invalid")) }
+        val blossom = HistoryDelivery(from, to, chat, sealed, null, listOf("https://blossom.invalid/"))
+        assertEquals(listOf("https://blossom.invalid/"), HistoryDelivery.parse(blossom.content())?.blossom)
+        assertNull(HistoryDelivery.parse(blossom.content().replace("https://blossom.invalid/", "https://blossom.invalid/?x=1")))
     }
 
     @Test

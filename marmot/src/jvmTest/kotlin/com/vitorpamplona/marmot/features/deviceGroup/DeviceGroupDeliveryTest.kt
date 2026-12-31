@@ -87,23 +87,31 @@ class DeviceGroupDeliveryTest {
         val outboxStore: InMemoryDeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
         val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
         val syncStore: InMemoryAccountSyncStore = InMemoryAccountSyncStore(),
-        deviceGroups: Boolean = true,
+        private val deviceGroups: Boolean = true,
     ) {
         val signer = NostrSignerInternal(keys)
-        val manager =
+        private val stateStore = SnapshotStateStore()
+        private val messageStore = SnapshotMessageStore()
+        private val bundleStore = SnapshotBundleStore()
+        private val trustStore = InMemoryDeviceGroupTrustStore()
+        private val kpStore = InMemoryPrivateKeyPackageStore()
+        var manager = buildManager()
+        val groups get() = manager.deviceGroups!!
+
+        private fun buildManager() =
             MarmotManager(
                 signer,
-                SnapshotStateStore(),
-                SnapshotMessageStore(),
-                SnapshotBundleStore(),
+                stateStore,
+                messageStore,
+                bundleStore,
                 publisher = relay,
                 deviceGroupConfig =
                     if (!deviceGroups) {
                         null
                     } else {
                         MarmotDeviceGroupConfig(
-                            InMemoryDeviceGroupTrustStore(),
-                            InMemoryPrivateKeyPackageStore(),
+                            trustStore,
+                            kpStore,
                             relays,
                             accountSyncStore = syncStore,
                             workStore = workStore,
@@ -111,7 +119,13 @@ class DeviceGroupDeliveryTest {
                         )
                     },
             )
-        val groups get() = manager.deviceGroups!!
+
+        /** A cold start over the same stores: what was only in memory is gone. */
+        suspend fun restart() {
+            manager = buildManager()
+            manager.restoreAll()
+            manager.deviceGroups!!.start()
+        }
 
         suspend fun slot(): String = manager.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
 
@@ -334,6 +348,51 @@ class DeviceGroupDeliveryTest {
             assertTrue(a.groups.peekOutbox().isEmpty(), "the second request is not answered within the hour")
             val later = TimeUtils.now() + MarmotDeviceGroupManager.REQUEST_ANSWER_INTERVAL_SECS + 1
             assertTrue(a.groups.broadcastDue(later).isNotEmpty(), "but once the hour is over")
+        }
+
+    @Test
+    fun anOwedAnswerSurvivesARestart() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            link(a, b)
+            val chat = "c8".repeat(32)
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            a.groups.changeSetting(chat, "pin", "true", now)
+            assertTrue(a.groups.broadcastDue(now, start = true).isNotEmpty())
+            a.flushOutbox(b)
+            b.groups.broadcastDue(now, start = true)
+            b.flushOutbox(a)
+            a.flushOutbox(b)
+            b.groups.broadcastDue(now, start = true)
+            b.flushOutbox(a)
+            assertTrue(a.groups.peekOutbox().isEmpty(), "the second request is owed, not answered")
+            // MDK keeps `answer_owed` in `small_state_sync`: a restart does not drop it.
+            a.restart()
+            val later = TimeUtils.now() + MarmotDeviceGroupManager.REQUEST_ANSWER_INTERVAL_SECS + 1
+            assertTrue(a.groups.broadcastDue(later).isNotEmpty(), "the owed answer goes out once the hour is over")
+        }
+
+    @Test
+    fun theDevicesALastBroadcastReachedSurviveARestart() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            val chat = "c9".repeat(32)
+            a.groups.start()
+            foundChat(a, chat)
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            b.flushOutbox()
+            a.flushOutbox()
+            // The broadcast is queued, then the process dies before a relay took it.
+            assertTrue(a.groups.broadcastDue(now).isNotEmpty())
+            a.restart()
+            assertTrue(a.groups.addNewDeviceToChats(b.slot(), now).isEmpty(), "after a restart, queued is still not enough")
+            a.flushOutbox(b)
+            assertEquals(1, a.groups.addNewDeviceToChats(b.slot(), now).size, "and a relay taking it after the restart counts")
         }
 
     @Test

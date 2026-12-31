@@ -39,6 +39,7 @@ import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.messages.KeyPackageBundle
+import com.vitorpamplona.mls.tree.LeafNodeSource
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
@@ -76,13 +77,14 @@ class DeviceGroupMembershipTest {
         deviceGroups: Boolean = true,
     ) {
         val signer = NostrSignerInternal(keys)
+        val published = ArrayList<Event>()
         val manager =
             MarmotManager(
                 signer,
                 SnapshotStateStore(),
                 SnapshotMessageStore(),
                 SnapshotBundleStore(),
-                publisher = ACCEPTING_RELAY,
+                publisher = { event, _ -> published.add(event).let { true } },
                 deviceGroupConfig = if (deviceGroups) MarmotDeviceGroupConfig(InMemoryDeviceGroupTrustStore(), InMemoryPrivateKeyPackageStore(), relays) else null,
             )
         val groups get() = manager.deviceGroups!!
@@ -381,5 +383,137 @@ class DeviceGroupMembershipTest {
                     .map { it.ciphersuite },
             )
             assertTrue(b.groups.topUpSiblings(TimeUtils.now() + 20).isNotEmpty())
+        }
+
+    // ---- unused Add leaves (mdk#3042, MDK `sibling_chat_gaps.rs` `decide_repair`) ----------------------
+
+    /** [of]'s heartbeat at [at], read by [to] at [at] (the read caps a heartbeat's time at the reading clock). */
+    private suspend fun heartbeat(
+        to: Device,
+        of: Device,
+        at: Long,
+    ) {
+        val deviceGroup = assertNotNull(to.groups.trust().trustedNostrGroupId)
+        val group = assertNotNull(to.manager.groupManager.getGroup(deviceGroup))
+        val roster = assertNotNull(to.groups.roster())
+        val view = group.view()
+        val leaf = (0 until view.leafCount).first { i -> view.leafNode(i)?.let { DeviceTagV1.read(it, roster) } == DeviceTagV1.Claim.Device(of.slot()) }
+        val event = Event("00".repeat(32), of.signer.pubKey, at, MarmotDeviceGroupKinds.HEARTBEAT, emptyArray(), DeviceHeartbeat.CONTENT, "")
+        to.groups.onAppEvent(deviceGroup, event.toJson(), leaf, group.epoch, now = at)
+    }
+
+    /** The leaves of [account] in [chat] as [device] holds it, with their `not_after` while still the leaf an Add installed. */
+    private fun leaves(
+        device: Device,
+        chat: String,
+        account: String,
+    ): List<Pair<Int, Long?>> {
+        val view = assertNotNull(device.manager.groupManager.getGroup(chat)).view()
+        return (0 until view.leafCount).mapNotNull { i ->
+            val leaf = view.leafNode(i) ?: return@mapNotNull null
+            if (view.memberIdentityHex(i) != account) return@mapNotNull null
+            i to leaf.lifetime?.notAfter?.takeIf { leaf.leafNodeSource == LeafNodeSource.KEY_PACKAGE }
+        }
+    }
+
+    /** Two passes of A's gap filling at [at]: a claim, then whatever the claim lets A do. */
+    private suspend fun fillTwice(
+        a: Device,
+        at: Long,
+    ): List<OutboundGroupEvent> = a.groups.fillMissingChats(at).removals + a.groups.fillMissingChats(at + 1).removals
+
+    @Test
+    fun anAddLeafNeverOpenedIsRetiredOnceItsSiblingWasActiveAnHourAfterItsKeyPackageExpired() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            val c = Device(KeyPair())
+            val t0 = TimeUtils.now()
+            a.ingest(b.groups.topUpSiblings(t0))
+            val chat = "e1".repeat(32)
+            // B is in the founding Add through its private KeyPackage, but never opens its sibling Welcome.
+            val created = a.groups.createChat(chat, relays, null, listOf(invite(a, c)), t0)
+            assertTrue(created.missing.isEmpty())
+            c.manager.ingest(
+                created.result.welcomes
+                    .single()
+                    .giftWrapEvent,
+            )
+            assertTrue(a.manager.requiresAccountDevices(chat))
+            val bLeaf =
+                leaves(a, chat, b.signer.pubKey).single {
+                    it.first !=
+                        a.manager.groupManager
+                            .getGroup(chat)!!
+                            .leafIndex
+                }
+            val until = assertNotNull(bLeaf.second, "B's leaf is still the one its Add installed")
+            val person = leaves(a, chat, c.signer.pubKey).single()
+            assertNotNull(person.second, "the invitee's leaf is fresh too")
+
+            // A just-added sibling, active, keeps its leaf while its KeyPackage lives.
+            heartbeat(a, b, until - 10)
+            assertTrue(fillTwice(a, until - 5).isEmpty(), "a just-added sibling survives")
+            // Its first heartbeat after the expiry starts the hour; within it, nothing goes.
+            heartbeat(a, b, until + 10)
+            assertTrue(fillTwice(a, until + 20).isEmpty())
+            heartbeat(a, b, until + 10 + MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS - 1)
+            assertTrue(fillTwice(a, until + 20 + MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS).isEmpty(), "not yet an hour of activity")
+            // An hour of activity after the expiry: one same-account Remove of B's leaf, under A's claim.
+            heartbeat(a, b, until + 10 + MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS)
+            val removal = fillTwice(a, until + 30 + MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS).single()
+            c.manager.ingest(removal.signedEvent)
+            assertEquals(1, leaves(a, chat, b.signer.pubKey).size, "only A's own leaf of the account is left")
+            assertEquals(listOf(person), leaves(a, chat, c.signer.pubKey), "the person's fresh leaf is never a sibling's")
+            assertEquals(listOf(person), leaves(c, chat, c.signer.pubKey))
+        }
+
+    @Test
+    fun aDeviceRotatesTheLeafItJoinedWithSoItsSiblingsKeepIt() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            val c = Device(KeyPair())
+            val t0 = TimeUtils.now()
+            // A person invites the account: both devices join from its published KeyPackages.
+            val chat = "e2".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val welcomes = c.manager.addMemberInvites(chat, listOf(invite(c, a), invite(c, b)), emptyList()).second
+            for (w in welcomes) {
+                a.manager.ingest(w.giftWrapEvent)
+                b.manager.ingest(w.giftWrapEvent)
+            }
+            assertTrue(a.manager.groupManager.isMember(chat) && b.manager.groupManager.isMember(chat))
+            assertTrue(a.manager.requiresAccountDevices(chat))
+            val until =
+                assertNotNull(
+                    leaves(a, chat, b.signer.pubKey).firstNotNullOfOrNull { (i, notAfter) ->
+                        notAfter.takeIf {
+                            i !=
+                                a.manager.groupManager
+                                    .getGroup(chat)!!
+                                    .leafIndex
+                        }
+                    },
+                )
+
+            // B's leaf is still its invite leaf: it rotates it within MDK's post-join jitter.
+            val rotated = b.manager.refreshStaleLeaves(t0) + b.manager.refreshStaleLeaves(t0 + MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS)
+            assertEquals(listOf(chat), rotated)
+            val commit = b.published.last()
+            a.manager.ingest(commit)
+            c.manager.ingest(commit)
+            assertTrue(
+                leaves(a, chat, b.signer.pubKey).all {
+                    it.second == null || it.first ==
+                        a.manager.groupManager
+                            .getGroup(chat)!!
+                            .leafIndex
+                },
+                "B's leaf is used",
+            )
+            assertTrue(b.manager.refreshStaleLeaves(t0 + 3 * MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS).isEmpty(), "once")
+
+            heartbeat(a, b, until + 10)
+            heartbeat(a, b, until + 10 + 2 * MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS)
+            assertTrue(fillTwice(a, until + 20 + 2 * MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS).isEmpty(), "a sibling that rotated keeps its leaf")
         }
 }
