@@ -552,11 +552,12 @@ class MarmotDeviceGroupManager internal constructor(
         nostrGroupId: HexKey,
         slot: HexKey,
         roster: DeviceRosterV1? = null,
+        stockOnlyAsFallback: Boolean = false,
     ): List<Int> {
         val r = roster ?: roster() ?: return emptyList()
         val view = groupManager.getGroup(nostrGroupId)?.view() ?: return emptyList()
-        val keys = HashSet<HexKey>()
-        r.device(slot)?.tagSignatureKey?.let { keys.add(it) }
+        val tagKey = r.device(slot)?.tagSignatureKey
+        val stockKeys = HashSet<HexKey>()
         keyPackages().held.forEach { h ->
             if (h.fromSlot == slot) {
                 runCatching {
@@ -564,14 +565,21 @@ class MarmotDeviceGroupManager internal constructor(
                         .decodeKeyPackage(h.keyPackage)
                         .leafNode.signatureKey
                         .toHexKey()
-                }.getOrNull()?.let { keys.add(it) }
+                }.getOrNull()?.let { if (it != tagKey) stockKeys.add(it) }
             }
         }
-        return (0 until view.leafCount).filter { i ->
-            val leaf = view.leafNode(i) ?: return@filter false
-            view.memberIdentityHex(i) == signer.pubKey &&
-                (leaf.signatureKey.toHexKey() in keys || DeviceTagV1.read(leaf, r, tagSuite()) == DeviceTagV1.Claim.Device(slot))
-        }
+
+        fun ownAccount(i: Int) = view.memberIdentityHex(i) == signer.pubKey && i != view.myLeafIndex
+        val byTag =
+            (0 until view.leafCount).filter { i ->
+                val leaf = view.leafNode(i) ?: return@filter false
+                ownAccount(i) &&
+                    (leaf.signatureKey.toHexKey() == tagKey || DeviceTagV1.read(leaf, r, tagSuite()) == DeviceTagV1.Claim.Device(slot) || (!stockOnlyAsFallback && leaf.signatureKey.toHexKey() in stockKeys))
+            }
+        if (byTag.isNotEmpty() || !stockOnlyAsFallback || stockKeys.isEmpty()) return byTag
+        // MDK `gap_repair` (mdk#3973): only when nothing reads as the device, a leaf signed with a key of
+        // the stock it handed this device, other than its tag key.
+        return (0 until view.leafCount).filter { i -> ownAccount(i) && view.leafNode(i)?.signatureKey?.toHexKey() in stockKeys }
     }
 
     /** Whether [nostrGroupId] already holds the device [slot] ([leavesOfDevice]). */
@@ -4025,8 +4033,10 @@ class MarmotDeviceGroupManager internal constructor(
             val mlsId = group.groupId.toHexKey()
             for (sibling in siblings) {
                 val gap = mlsId to sibling.slot
-                val present = leavesOfDevice(chat, sibling.slot, roster)
-                val retire = if (present.isNotEmpty()) unusedAddLeaves(group, gap, present, now) else null
+                val present = leavesOfDevice(chat, sibling.slot, roster, stockOnlyAsFallback = true)
+                // MDK `decide_repair`: a chat that would refuse the sibling's Add for any reason but being
+                // full of the account's leaves (here: no relay a sibling Welcome can carry) retires nothing.
+                val retire = if (present.isNotEmpty() && siblingWelcomeRelays(group) > 0) unusedAddLeaves(group, gap, present, now) else null
                 if (present.isNotEmpty()) {
                     // A leaf of the sibling is back: whatever it left before no longer holds Adds back.
                     if (DeviceGroupMembership.SelfRemoved(mlsId, sibling.slot) in left) forgetSelfRemoved(mlsId, sibling.slot)
@@ -4105,6 +4115,14 @@ class MarmotDeviceGroupManager internal constructor(
         val activeEnds = last + APPROVER_ACTIVE_SECS
         return if (now < activeEnds) minOf(activeEnds, windowEnds) else null
     }
+
+    /** How many relays [group] names that a sibling Welcome can be carried on (MDK `SiblingAddRefusal::ChatRelays` when 0). */
+    private fun siblingWelcomeRelays(group: MlsGroup): Int =
+        AppDataDictionary
+            .fromExtensionsOrEmpty(group.view().extensions)[NostrRoutingV1.COMPONENT_ID]
+            ?.let { runCatching { NostrRoutingV1.decode(it).relays }.getOrNull() }
+            .orEmpty()
+            .count { runCatching { NostrRoutingV1.requireValidRelayUrl(it) }.isSuccess }
 
     /** Sibling Add leaves never used, by (chat, slot): their KeyPackages' latest `not_after`, and the first activity read after it. Memory only, as MDK's. */
     private val unusedAdds = HashMap<Pair<HexKey, HexKey>, Pair<Long, Long?>>()
