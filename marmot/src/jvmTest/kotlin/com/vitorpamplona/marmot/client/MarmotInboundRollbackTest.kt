@@ -363,6 +363,56 @@ class MarmotInboundRollbackTest {
         }
 
     @Test
+    fun reloadStateKeepsOurOwnSenderRatchetAheadOfWhatWeSent() =
+        runBlocking<Unit> {
+            val aliceMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val bobStore = SnapshotStateStore()
+            val bobMgr = MlsGroupManager(bobStore, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val alicePub = account(0x5a).toHexKey()
+            val bobPub = account(0x5b).toHexKey()
+            aliceMgr.createGroup(groupA, account(0x5a))
+            aliceMgr.updateGroupExtensions(
+                groupA,
+                listOf(MarmotGroupData(nostrGroupId = groupA, adminPubkeys = listOf(alicePub)).toExtension()),
+            )
+            val bobBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x5b), ByteArray(0))
+            val addBob = aliceMgr.addMember(groupA, bobBundle.keyPackage.toTlsBytes())
+            bobMgr.processWelcome(addBob.welcomeBytes!!, bobBundle)
+
+            val aliceInbound = MarmotInboundProcessor(aliceMgr, KeyPackageRotationManager())
+            val bobInbound = MarmotInboundProcessor(bobMgr, KeyPackageRotationManager())
+            aliceInbound.trackGroup(groupA)
+            bobInbound.trackGroup(groupA)
+
+            suspend fun send(
+                from: MlsGroupManager,
+                author: String,
+                text: String,
+            ) = MarmotOutboundProcessor(from)
+                .buildGroupEventFromBytes(groupA, innerEventJson(author, text).encodeToByteArray())
+                .signedEvent
+
+            val beforeSend = bobMgr.snapshot(groupA)!!
+            assertIs<GroupEventResult.ApplicationMessage>(aliceInbound.processGroupEvent(send(bobMgr, bobPub, "one")))
+            val fromAlice = send(aliceMgr, alicePub, "rolled back")
+            assertIs<GroupEventResult.ApplicationMessage>(bobInbound.processGroupEvent(fromAlice))
+
+            bobInbound.resetGroup(groupA) { bobMgr.reloadState(groupA, beforeSend) }
+
+            assertIs<GroupEventResult.ApplicationMessage>(bobInbound.processGroupEvent(fromAlice))
+            assertIs<GroupEventResult.ApplicationMessage>(
+                aliceInbound.processGroupEvent(send(bobMgr, bobPub, "two")),
+                "a peer must still open what we send after the reload",
+            )
+
+            // The stored position moved with it, so a restart does not rewind it either.
+            bobMgr.reloadState(groupA, beforeSend)
+            val restarted = MlsGroupManager(bobStore, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            restarted.restoreAll()
+            assertIs<GroupEventResult.ApplicationMessage>(aliceInbound.processGroupEvent(send(restarted, bobPub, "three")))
+        }
+
+    @Test
     fun rolledBackApplicationAndCommitReplayAfterResetGroup() =
         runBlocking<Unit> {
             val setup = buildLinearGroup(groupA)

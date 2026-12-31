@@ -376,12 +376,19 @@ class MlsGroupManager(
      * not pushed into the retention window (so rolled-back uncommitted epochs do not evict older
      * retained epochs). For convergence branch rewinds where traffic on the abandoned epoch must
      * remain peelable, use [installState].
+     *
+     * This leaf's own sender ratchet is never rewound while the epoch is unchanged: a message sent
+     * after [state] was taken is already out, and reusing its generation would encrypt under a spent
+     * key and leave the next message unreadable to every peer. When the reload also goes back an
+     * epoch, the live ratchet belongs to the later epoch and cannot be carried over, so [state] must
+     * then have been taken after the last message sent in its own epoch.
      */
     suspend fun reloadState(
         nostrGroupId: HexKey,
         state: MlsGroupState,
     ) = mutex.withLock {
         val restored = MlsGroup.restore(state, MarmotGroupPolicy)
+        groups[nostrGroupId]?.exportOwnSenderRatchet()?.let { restored.restoreOwnSenderRatchet(it) }
         putGroup(nostrGroupId, restored)
         formerTrees.remove(nostrGroupId)
         persistGroup(nostrGroupId)
