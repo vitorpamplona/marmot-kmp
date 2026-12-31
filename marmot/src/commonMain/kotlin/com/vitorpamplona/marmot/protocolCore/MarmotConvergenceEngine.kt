@@ -414,6 +414,7 @@ class MarmotConvergenceEngine(
                 trim(ctx)
                 pruneDeferredLosers(ctx)
                 admitDisbandForSelection(groupId, ctx)
+                admitReInitForSelection(groupId, ctx)
                 windowSnapshot(groupId, ctx)
             }
         writeWindow(write)
@@ -450,6 +451,24 @@ class MarmotConvergenceEngine(
         if (groupManager.getGroup(groupId)?.currentGroupState()?.isDisbanded != true) return
         val pass = ctx.pass ?: openPass(groupId, ctx, forkDetected = false)
         pass.markDisbandCandidateAdmitted()
+        ctx.lifecycle = pass.lifecycleWhileRunning(ctx.lifecycle)
+    }
+
+    /**
+     * A ReInit Commit reached canonical state (`protocol-core/reinit.md`): open a pass and wait for
+     * selection before the predecessor counts as reinitialized, as MDK does (its confirm schedules a
+     * convergence pass; settlement runs `detect_fork`, then `Reinitialized`). A competing Commit from
+     * the same epoch that arrives inside the window is compared with the ReInit on its merits; with
+     * none, the pass settles on quiescence and the group is `Stable` and frozen.
+     */
+    private fun admitReInitForSelection(
+        groupId: HexKey,
+        ctx: GroupContext,
+    ) {
+        if (ctx.lifecycle == GroupLifecycleState.DISBANDED) return
+        if (groupManager.getGroup(groupId)?.reInitPending == null) return
+        val pass = ctx.pass ?: openPass(groupId, ctx, forkDetected = false)
+        pass.markReInitCandidateAdmitted()
         ctx.lifecycle = pass.lifecycleWhileRunning(ctx.lifecycle)
     }
 

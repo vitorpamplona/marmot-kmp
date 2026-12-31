@@ -91,8 +91,15 @@ class GroupReInitFlowTest {
                         true
                     },
                 supportedComponents = components,
-            ).also { it.supportedCiphersuites = suites }
+            ).also {
+                it.supportedCiphersuites = suites
+                // MDK's `MaintenanceTiming::immediate()`: no random delays, answers at once.
+                it.reInit.autoUpgradeDelayMaxSecs = 0
+            }
         val pubKey get() = signer.pubKey
+
+        /** Carries the convergence pass a ReInit commit opens to settlement (1 s of quiescence). */
+        suspend fun settle() = manager.driveConvergenceToSettlement(pollMs = 5)
 
         /** Ingest everything on the bus this member did not publish, in order; returns the results. */
         suspend fun sync(from: Int = 0): List<MarmotIngestResult> = bus.drop(from).filter { it !in published }.map { manager.ingest(it) }
@@ -152,6 +159,8 @@ class GroupReInitFlowTest {
             assertTrue(alice.manager.isReInitialized(g))
             bob.sync(mark)
             carol.sync(mark)
+            // The ReInit opened a convergence pass everywhere; it settles on quiescence.
+            listOf(alice, bob, carol).forEach { it.settle() }
             assertTrue(bob.manager.isReInitialized(g))
             assertTrue(carol.manager.isReInitialized(g))
             assertFailsWith<MarmotGroupReInitializedException> { bob.manager.buildTextMessage(g, "still here?") }
@@ -244,6 +253,8 @@ class GroupReInitFlowTest {
             mark = bus.size
             assertEquals(listOf(g), alice.manager.reInit.advance(), "commits once every offer is in")
             bob.sync(mark)
+            alice.settle()
+            bob.settle()
             assertEquals(listOf(g), alice.manager.reInit.advance(), "then creates the successor")
             val successor = assertNotNull(alice.manager.reInit.successorOf(g))
             val welcome =
@@ -290,6 +301,7 @@ class GroupReInitFlowTest {
             mark = bus.size
             assertTrue(alice.manager.reInit.commitUpgrade(g))
             val commit = bus.drop(mark).single()
+            alice.settle()
             val successor = assertNotNull(alice.manager.reInit.completeUpgrade(g))
             val welcome =
                 alice.manager.reInit
@@ -298,6 +310,8 @@ class GroupReInitFlowTest {
             assertEquals(MarmotIngestResult.Ignored(MarmotGroupReInit.DEFERRED), bob.manager.ingest(welcome.giftWrapEvent))
             assertNull(bob.manager.groupManager.getGroup(successor))
             bob.manager.ingest(commit)
+            assertNull(bob.manager.groupManager.getGroup(successor), "still waits for the ReInit's convergence pass")
+            bob.settle()
             assertNotNull(bob.manager.groupManager.getGroup(successor), "the deferred Welcome joined once the commit applied")
         }
 
@@ -403,6 +417,7 @@ class GroupReInitFlowTest {
         mark = bus.size
         assertTrue(alice.manager.reInit.commitUpgrade(g))
         others.forEach { it.sync(mark) }
+        (others + alice).forEach { it.settle() }
         return assertNotNull(alice.manager.reInit.completeUpgrade(g))
     }
 

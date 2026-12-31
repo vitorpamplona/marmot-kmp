@@ -88,6 +88,7 @@ class ConvergencePass(
     private var frozen: Boolean = false
     private var forkDetected: Boolean = false
     private var disbandCandidateAdmitted: Boolean = false
+    private var reInitCandidateAdmitted: Boolean = false
 
     private val batch = mutableListOf<Any>()
 
@@ -106,7 +107,7 @@ class ConvergencePass(
     val isFrozen: Boolean get() = frozen
 
     /** True once an eligible divergent edge made this a recovery pass. */
-    val isRecovery: Boolean get() = forkDetected || disbandCandidateAdmitted
+    val isRecovery: Boolean get() = forkDetected || disbandCandidateAdmitted || reInitCandidateAdmitted
 
     /**
      * Admit [input] into this pass.
@@ -151,6 +152,15 @@ class ConvergencePass(
      */
     fun markDisbandCandidateAdmitted() {
         disbandCandidateAdmitted = true
+    }
+
+    /**
+     * Record that a ReInit Commit was applied (`protocol-core/reinit.md`): like a disband, it freezes
+     * the group, so MDK forces `Stable -> Recovering` (its `detect_fork` before `Reinitialized`) and
+     * the ReInit only counts once branch selection kept it. Restarts nothing.
+     */
+    fun markReInitCandidateAdmitted() {
+        reInitCandidateAdmitted = true
     }
 
     fun isClosed(nowMs: Long = monotonicNowMs()): Boolean = frozen || nowMs >= cutoffMs

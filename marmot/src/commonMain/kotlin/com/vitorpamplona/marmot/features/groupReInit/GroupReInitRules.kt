@@ -155,7 +155,8 @@ object GroupReInitRules {
      * The ReInit extensions an active admin proposes (MDK's `plan_reinit_commit`): the parent's
      * GroupContext with `0x8004` rotated to [newNostrGroupId] (on [relays], or the parent's), the
      * `0x8010` origin naming the epoch the commit creates and [creatorSignatureKey], and `0x8010`
-     * added to the required `app_components`.
+     * added to the required `app_components`. [requireV3Only] is MDK's `RequireV3Only` account-proof
+     * transition: `0x8011` required in place of `0x8009`.
      */
     fun buildReInitExtensions(
         parentExtensions: List<Extension>,
@@ -164,10 +165,15 @@ object GroupReInitRules {
         creatorSignatureKey: ByteArray,
         newNostrGroupId: ByteArray,
         relays: List<String>? = null,
+        requireV3Only: Boolean = false,
     ): List<Extension> {
         val dictionary = AppDataDictionary.fromExtensionsOrEmpty(parentExtensions)
         val required = ComponentsList.supportedOrRequired(dictionary)
-        val newRequired = if (GroupReInitV1.COMPONENT_ID in required) required else required + GroupReInitV1.COMPONENT_ID
+        var newRequired = if (GroupReInitV1.COMPONENT_ID in required) required else required + GroupReInitV1.COMPONENT_ID
+        if (requireV3Only) {
+            newRequired = newRequired.filter { it != AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 }
+            if (AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3 !in newRequired) newRequired = newRequired + AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+        }
         var newDictionary =
             dictionary
                 .with(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(newRequired))

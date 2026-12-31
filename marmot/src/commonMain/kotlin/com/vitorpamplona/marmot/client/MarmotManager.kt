@@ -321,6 +321,10 @@ class MarmotManager(
      */
     val reInit: MarmotGroupReInit = MarmotGroupReInit(this)
 
+    init {
+        installWelcomeAdmission()
+    }
+
     /**
      * Called for every kind:1210 row this client DERIVES, so a front end can
      * surface it in the conversation as it happens.
@@ -2151,6 +2155,9 @@ class MarmotManager(
         Event.fromJsonOrNull(json)?.let { onSystemRowDerived?.invoke(nostrGroupId, it) }
     }
 
+    /** Carries open convergence passes to settlement, for the ReInit flow (a ReInit commit opens one). */
+    internal fun carryConvergence() = startConvergenceSettler()
+
     /** [commitAndPublish] for the ReInit flow ([MarmotGroupReInit]), on the group's own relays. */
     internal suspend fun publishReInitCommit(
         nostrGroupId: HexKey,
@@ -2233,6 +2240,13 @@ class MarmotManager(
                 // lost and needs regenerating, or become impossible. Doing it
                 // here is what makes the request survive a losing branch
                 // instead of being dropped with the pass.
+                // A ReInit the pass kept now counts: its Welcomes may join, its retirement starts.
+                try {
+                    reInit.onSettled(resolution.groupId)
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("MarmotManager", "Could not follow the settled ReInit of ${resolution.groupId}", e)
+                }
                 val outcome = resolveDisbandRequest(resolution.groupId)
                 if (outcome != DisbandResolution.NOT_REQUESTED) {
                     Log.d("MarmotManager") {
@@ -4522,8 +4536,20 @@ class MarmotManager(
     var peerPqKeyPins: PeerPqKeyPins? = null
         set(value) {
             field = value
-            inboundProcessor.welcomeAdmission = value?.let { pins -> { group, groupId -> admitWelcome(pins, group, groupId) } }
+            installWelcomeAdmission()
         }
+
+    /**
+     * Every ordinary Welcome passes the ReInit guards ([MarmotGroupReInit.admitOrdinaryWelcome]),
+     * then the post-quantum key pins when [peerPqKeyPins] is set.
+     */
+    private fun installWelcomeAdmission() {
+        val pins = peerPqKeyPins
+        inboundProcessor.welcomeAdmission = { group, groupId ->
+            reInit.admitOrdinaryWelcome(group, groupId)
+            if (pins != null) admitWelcome(pins, group, groupId)
+        }
+    }
 
     /** What a founding Add requires when every invitee carries a valid `0x8011`. */
     enum class NewGroupPqSelection {
