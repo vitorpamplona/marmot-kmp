@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRetirement
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.marmot.features.groupReInit.MarmotGroupReInit
 import com.vitorpamplona.marmot.features.groupReInit.MarmotReInitKinds
 import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
@@ -340,6 +341,13 @@ private suspend fun MarmotManager.ingestGroupEvent(ge: GroupEvent): MarmotIngest
     // An application message this device sent: its echo can never decrypt here (see buildGroupMessage).
     // (Before 3.4 own echoes were kept with the terminal ingest markers; those still count.)
     if (isOwnEcho(ge.id) || isTerminallyIngested(ge.id)) return MarmotIngestResult.Ignored("own message")
+    // `features/group-reinit.md`: a predecessor whose ReInit settled takes no more traffic, its
+    // frozen-epoch messages and later Commits alike (MDK drops them as `Ignored{UnknownGroup}`).
+    val target = ge.groupId()
+    if (target != null && reInit.isRetired(target)) {
+        markTerminallyIngested(ge.id)
+        return MarmotIngestResult.Ignored(MarmotGroupReInit.RETIRED)
+    }
     val result = ingestGroupEventUnrefreshed(ge)
     // A device-group Commit, applied directly or by a convergence pass, may change the roster.
     deviceGroups?.refresh()

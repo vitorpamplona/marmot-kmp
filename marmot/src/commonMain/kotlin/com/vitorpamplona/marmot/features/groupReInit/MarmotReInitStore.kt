@@ -20,6 +20,8 @@
  */
 package com.vitorpamplona.marmot.features.groupReInit
 
+import com.vitorpamplona.marmot.OutboundGroupEvent
+import com.vitorpamplona.marmot.features.deviceGroup.DeviceGroupOutbox
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import kotlin.concurrent.Volatile
@@ -27,8 +29,10 @@ import kotlin.concurrent.Volatile
 /**
  * Where [MarmotGroupReInit] keeps its state, as one blob: this device's unpublished ReInit
  * KeyPackage offers (with their private keys), an admin's open upgrades (with the successor
- * creator's private leaf key), the Welcomes Phase 2 still owes, and the predecessor-to-successor
- * lineage. It holds private keys, so the app encrypts it at rest.
+ * creator's private leaf key), the Welcomes Phase 2 still owes, the predecessor-to-successor
+ * lineage, the reinitialized predecessors' retirement clocks, the ReInit Welcomes waiting for their
+ * commit, and the kind 462/463 messages no relay has taken yet. It holds private keys, so the app
+ * encrypts it at rest.
  */
 interface MarmotReInitStore {
     /** The saved blob, null when none was ever saved. Throws when the store cannot answer. */
@@ -70,6 +74,8 @@ class ReInitReceivedOffer(
     /** The offer's KeyPackage, as sent (framed). */
     val keyPackage: ByteArray,
     val notAfter: Long,
+    /** The epoch the sender was at when it sent the offer (MDK keeps the newest per leaf by it). */
+    val sendingEpoch: Long = 0,
 )
 
 /** An upgrade this device, an active admin, started in [nostrGroupId]. */
@@ -87,8 +93,20 @@ class ReInitAdminUpgrade(
     val newGroupId: ByteArray = ByteArray(0),
     val newNostrGroupId: String = "",
     val phase: Int = PHASE_COLLECTING,
+    /**
+     * The next step's due time, in seconds: in [PHASE_SCHEDULED] when the kind 462 goes out, in
+     * [PHASE_COLLECTING] when the commit's countdown ends (0 while none runs), MDK's
+     * `ReInitAutoUpgradeSchedule.due_at`.
+     */
+    val dueAt: Long = 0,
+    /** The predecessor epoch the last kind 462 was sent in, -1 when unknown (a layout-1 blob). */
+    val requestEpoch: Long = -1,
+    /** The predecessor epoch the ReInit commit was staged on, in [PHASE_COMMITTED]. */
+    val commitEpoch: Long = -1,
 ) {
     fun copy(
+        requestId: String = this.requestId,
+        requestedAt: Long = this.requestedAt,
         offers: List<ReInitReceivedOffer> = this.offers,
         creatorPrivateKey: ByteArray = this.creatorPrivateKey,
         creatorPublicKey: ByteArray = this.creatorPublicKey,
@@ -96,7 +114,10 @@ class ReInitAdminUpgrade(
         newGroupId: ByteArray = this.newGroupId,
         newNostrGroupId: String = this.newNostrGroupId,
         phase: Int = this.phase,
-    ) = ReInitAdminUpgrade(nostrGroupId, requestId, targetCiphersuite, requestedAt, offers, creatorPrivateKey, creatorPublicKey, creatorLeafExtensions, newGroupId, newNostrGroupId, phase)
+        dueAt: Long = this.dueAt,
+        requestEpoch: Long = this.requestEpoch,
+        commitEpoch: Long = this.commitEpoch,
+    ) = ReInitAdminUpgrade(nostrGroupId, requestId, targetCiphersuite, requestedAt, offers, creatorPrivateKey, creatorPublicKey, creatorLeafExtensions, newGroupId, newNostrGroupId, phase, dueAt, requestEpoch, commitEpoch)
 
     companion object {
         /** The kind 462 went out; offers are coming in. */
@@ -104,6 +125,9 @@ class ReInitAdminUpgrade(
 
         /** The ReInit commit was published (Phase 1); the successor is created once it settles. */
         const val PHASE_COMMITTED = 1
+
+        /** The kind 462 waits for [dueAt], MDK's random delay before a request. */
+        const val PHASE_SCHEDULED = 2
     }
 }
 
@@ -114,6 +138,69 @@ class ReInitPendingWelcome(
     /** The gift wrap's JSON. */
     val giftWrapJson: String,
     val welcomeKind: Int,
+    /** MDK's `deliver_until`: `min(created + 7 days, KeyPackage not_after)`; past it the Welcome is dropped. */
+    val deliverUntil: Long = Long.MAX_VALUE,
+)
+
+/**
+ * A predecessor whose ReInit settled here, and its retirement clock (`features/group-reinit.md`
+ * "Abandonment"): MDK's tombstone.
+ */
+class ReInitPredecessor(
+    val nostrGroupId: String,
+    val settledAt: Long,
+    /** After it the resumption PSK and every unused offer are erased, and no ReInit Welcome joins. */
+    val abandonmentDeadline: Long,
+    /** The PSK and offers were erased: the deadline passed, the successor joined, or the notice was dismissed. */
+    val erased: Boolean = false,
+    /** The user dismissed the "successor not received" notice. */
+    val dismissed: Boolean = false,
+) {
+    fun copy(
+        erased: Boolean = this.erased,
+        dismissed: Boolean = this.dismissed,
+    ) = ReInitPredecessor(nostrGroupId, settledAt, abandonmentDeadline, erased, dismissed)
+}
+
+/** A ReInit Welcome held until its predecessor's ReInit commit settles (MDK's `reinit_deferred` row). */
+class ReInitDeferredWelcome(
+    val oldNostrGroupId: String,
+    /** The Welcome rumor's JSON: a kind 444 with an `i` tag, or a kind 442 with `delivery_kind = 2`. */
+    val rumorJson: String,
+)
+
+/**
+ * A kind 462 this member owes an offer to, sent once [dueAt] passes (MDK's `reinit_offers_owed`,
+ * one per group). MDK holds it in memory; a one-shot client (`amy`) exits inside the jitter, so
+ * it is stored here.
+ */
+class ReInitOwedAnswer(
+    val nostrGroupId: String,
+    val targetCiphersuite: Int,
+    val requestId: String,
+    val dueAt: Long,
+)
+
+/**
+ * One ReInit this device took part in, what MDK keeps as a continuity edge
+ * (`AppReInitContinuityEdge`) and a backup's lineage names (`{"predecessor", "successor",
+ * "old_epoch", "ciphersuite"}`): the replaced group and the group that replaced it, by both ids,
+ * and the successor's origin ([GroupReInitV1.Origin][com.vitorpamplona.marmot.appComponents.GroupReInitV1.Origin]).
+ * MDK's restore refuses a link unless the successor's origin names [oldGroupId] and [oldGroupEpoch].
+ */
+class ReInitLineageLink(
+    val oldNostrGroupId: String,
+    val successorNostrGroupId: String,
+    /** The replaced group's MLS group id: a backup link's `predecessor` (hex). */
+    val oldGroupId: ByteArray,
+    /** The successor's MLS group id: a backup link's `successor` (hex). */
+    val successorGroupId: ByteArray,
+    /** The origin's `old_group_epoch`: the predecessor's epoch after the ReInit commit, a backup link's `old_epoch`. */
+    val oldGroupEpoch: Long,
+    /** The successor's ciphersuite, a backup link's `ciphersuite`. */
+    val ciphersuite: Int,
+    /** The origin's `primary_creator_signature_key`. */
+    val primaryCreatorSignatureKey: ByteArray,
 )
 
 /** Everything [MarmotReInitStore] holds. */
@@ -123,17 +210,36 @@ class ReInitStoreState(
     val pendingWelcomes: List<ReInitPendingWelcome> = emptyList(),
     /** Predecessor nostr group id to successor nostr group id. */
     val lineage: Map<String, String> = emptyMap(),
+    val predecessors: List<ReInitPredecessor> = emptyList(),
+    /** SHA-256 (hex) of every ReInit Welcome this device joined from, MDK's `accepted_reinit_welcomes`. */
+    val acceptedWelcomes: List<String> = emptyList(),
+    val deferredWelcomes: List<ReInitDeferredWelcome> = emptyList(),
+    /** Kind 462/463 messages, sealed for their group, that no relay took yet. */
+    val outbox: List<OutboundGroupEvent> = emptyList(),
+    val owedAnswers: List<ReInitOwedAnswer> = emptyList(),
+    val links: List<ReInitLineageLink> = emptyList(),
 ) {
     fun copy(
         offers: List<ReInitOwnOffer> = this.offers,
         upgrades: List<ReInitAdminUpgrade> = this.upgrades,
         pendingWelcomes: List<ReInitPendingWelcome> = this.pendingWelcomes,
         lineage: Map<String, String> = this.lineage,
-    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage)
+        predecessors: List<ReInitPredecessor> = this.predecessors,
+        acceptedWelcomes: List<String> = this.acceptedWelcomes,
+        deferredWelcomes: List<ReInitDeferredWelcome> = this.deferredWelcomes,
+        outbox: List<OutboundGroupEvent> = this.outbox,
+        owedAnswers: List<ReInitOwedAnswer> = this.owedAnswers,
+        links: List<ReInitLineageLink> = this.links,
+    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox, owedAnswers, links)
 
+    /**
+     * Layout [FORMAT_V2]: layout 1's fields, in its order, each record extended at its end (see
+     * [decode] for the field list), then the predecessors, accepted Welcome digests, deferred
+     * Welcomes, the outbox ([DeviceGroupOutbox]'s bytes), the owed answers and the lineage links.
+     */
     fun encode(): ByteArray {
         val w = TlsWriter()
-        w.putOpaqueVarInt(FORMAT.encodeToByteArray())
+        w.putOpaqueVarInt(FORMAT_V2.encodeToByteArray())
         w.putUint32(offers.size.toLong())
         for (o in offers) {
             w.putOpaqueVarInt(o.oldNostrGroupId.encodeToByteArray())
@@ -158,6 +264,7 @@ class ReInitStoreState(
                 w.putOpaqueVarInt(r.senderPubKey.encodeToByteArray())
                 w.putOpaqueVarInt(r.keyPackage)
                 w.putUint64(r.notAfter)
+                w.putUint64(r.sendingEpoch)
             }
             w.putOpaqueVarInt(u.creatorPrivateKey)
             w.putOpaqueVarInt(u.creatorPublicKey)
@@ -165,6 +272,9 @@ class ReInitStoreState(
             w.putOpaqueVarInt(u.newGroupId)
             w.putOpaqueVarInt(u.newNostrGroupId.encodeToByteArray())
             w.putUint8(u.phase)
+            w.putUint64(u.dueAt)
+            putSigned(w, u.requestEpoch)
+            putSigned(w, u.commitEpoch)
         }
         w.putUint32(pendingWelcomes.size.toLong())
         for (p in pendingWelcomes) {
@@ -172,24 +282,75 @@ class ReInitStoreState(
             w.putOpaqueVarInt(p.recipientPubKey.encodeToByteArray())
             w.putOpaqueVarInt(p.giftWrapJson.encodeToByteArray())
             w.putUint16(p.welcomeKind)
+            w.putUint64(p.deliverUntil)
         }
         w.putUint32(lineage.size.toLong())
         for ((old, new) in lineage) {
             w.putOpaqueVarInt(old.encodeToByteArray())
             w.putOpaqueVarInt(new.encodeToByteArray())
         }
+        w.putUint32(predecessors.size.toLong())
+        for (p in predecessors) {
+            w.putOpaqueVarInt(p.nostrGroupId.encodeToByteArray())
+            w.putUint64(p.settledAt)
+            w.putUint64(p.abandonmentDeadline)
+            w.putUint8(if (p.erased) 1 else 0)
+            w.putUint8(if (p.dismissed) 1 else 0)
+        }
+        w.putUint32(acceptedWelcomes.size.toLong())
+        acceptedWelcomes.forEach { w.putOpaqueVarInt(it.encodeToByteArray()) }
+        w.putUint32(deferredWelcomes.size.toLong())
+        for (d in deferredWelcomes) {
+            w.putOpaqueVarInt(d.oldNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(d.rumorJson.encodeToByteArray())
+        }
+        w.putOpaqueVarInt(DeviceGroupOutbox(outbox).encode())
+        w.putUint32(owedAnswers.size.toLong())
+        for (o in owedAnswers) {
+            w.putOpaqueVarInt(o.nostrGroupId.encodeToByteArray())
+            w.putUint16(o.targetCiphersuite)
+            w.putOpaqueVarInt(o.requestId.encodeToByteArray())
+            w.putUint64(o.dueAt)
+        }
+        w.putUint32(links.size.toLong())
+        for (l in links) {
+            w.putOpaqueVarInt(l.oldNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(l.successorNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(l.oldGroupId)
+            w.putOpaqueVarInt(l.successorGroupId)
+            w.putUint64(l.oldGroupEpoch)
+            w.putUint16(l.ciphersuite)
+            w.putOpaqueVarInt(l.primaryCreatorSignatureKey)
+        }
         return w.toByteArray()
     }
 
     companion object {
-        /** The blob's layout tag. A new layout is a new tag; this one never changes. */
+        /** Layout 1's tag. Never written any more, always read. */
         const val FORMAT = "marmot-reinit-v1"
 
-        /** [encode] read back; null bytes are an empty state, an unknown layout throws. */
+        /** The layout [encode] writes. A new layout is a new tag; this one never changes. */
+        const val FORMAT_V2 = "marmot-reinit-v2"
+
+        /** -1 (unknown) is stored as `u64::MAX`. */
+        private fun putSigned(
+            w: TlsWriter,
+            value: Long,
+        ) = w.putUint64(if (value < 0) -1L else value)
+
+        /**
+         * [encode] read back, layout 1 or 2; null bytes are an empty state, an unknown layout throws.
+         * A layout-1 blob reads with every later field at its default.
+         */
         fun decode(bytes: ByteArray?): ReInitStoreState {
             if (bytes == null) return ReInitStoreState()
             val r = TlsReader(bytes)
-            require(r.readOpaqueVarInt().decodeToString() == FORMAT) { "unknown ReInit store layout" }
+            val v2 =
+                when (r.readOpaqueVarInt().decodeToString()) {
+                    FORMAT -> false
+                    FORMAT_V2 -> true
+                    else -> throw IllegalArgumentException("unknown ReInit store layout")
+                }
             val offers =
                 List(r.readUint32().toInt()) {
                     ReInitOwnOffer(
@@ -211,7 +372,13 @@ class ReInitStoreState(
                     val requestedAt = r.readUint64()
                     val received =
                         List(r.readUint32().toInt()) {
-                            ReInitReceivedOffer(r.readUint32().toInt(), r.readOpaqueVarInt().decodeToString(), r.readOpaqueVarInt(), r.readUint64())
+                            ReInitReceivedOffer(
+                                senderLeafIndex = r.readUint32().toInt(),
+                                senderPubKey = r.readOpaqueVarInt().decodeToString(),
+                                keyPackage = r.readOpaqueVarInt(),
+                                notAfter = r.readUint64(),
+                                sendingEpoch = if (v2) r.readUint64() else 0,
+                            )
                         }
                     ReInitAdminUpgrade(
                         nostrGroupId = groupId,
@@ -225,16 +392,56 @@ class ReInitStoreState(
                         newGroupId = r.readOpaqueVarInt(),
                         newNostrGroupId = r.readOpaqueVarInt().decodeToString(),
                         phase = r.readUint8(),
+                        dueAt = if (v2) r.readUint64() else 0,
+                        requestEpoch = if (v2) r.readUint64() else -1,
+                        commitEpoch = if (v2) r.readUint64() else -1,
                     )
                 }
             val welcomes =
                 List(r.readUint32().toInt()) {
-                    ReInitPendingWelcome(r.readOpaqueVarInt().decodeToString(), r.readOpaqueVarInt().decodeToString(), r.readOpaqueVarInt().decodeToString(), r.readUint16())
+                    ReInitPendingWelcome(
+                        r.readOpaqueVarInt().decodeToString(),
+                        r.readOpaqueVarInt().decodeToString(),
+                        r.readOpaqueVarInt().decodeToString(),
+                        r.readUint16(),
+                        if (v2) r.readUint64() else Long.MAX_VALUE,
+                    )
                 }
             val lineage = LinkedHashMap<String, String>()
             repeat(r.readUint32().toInt()) { lineage[r.readOpaqueVarInt().decodeToString()] = r.readOpaqueVarInt().decodeToString() }
+            if (!v2) {
+                r.requireFullyConsumed("ReInitStoreState")
+                return ReInitStoreState(offers, upgrades, welcomes, lineage)
+            }
+            val predecessors =
+                List(r.readUint32().toInt()) {
+                    ReInitPredecessor(r.readOpaqueVarInt().decodeToString(), r.readUint64(), r.readUint64(), readFlag(r), readFlag(r))
+                }
+            val accepted = List(r.readUint32().toInt()) { r.readOpaqueVarInt().decodeToString() }
+            val deferred = List(r.readUint32().toInt()) { ReInitDeferredWelcome(r.readOpaqueVarInt().decodeToString(), r.readOpaqueVarInt().decodeToString()) }
+            val outbox = DeviceGroupOutbox.decode(r.readOpaqueVarInt()).events
+            val owed = List(r.readUint32().toInt()) { ReInitOwedAnswer(r.readOpaqueVarInt().decodeToString(), r.readUint16(), r.readOpaqueVarInt().decodeToString(), r.readUint64()) }
+            val links =
+                List(r.readUint32().toInt()) {
+                    ReInitLineageLink(
+                        oldNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                        successorNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                        oldGroupId = r.readOpaqueVarInt(),
+                        successorGroupId = r.readOpaqueVarInt(),
+                        oldGroupEpoch = r.readUint64(),
+                        ciphersuite = r.readUint16(),
+                        primaryCreatorSignatureKey = r.readOpaqueVarInt(),
+                    )
+                }
             r.requireFullyConsumed("ReInitStoreState")
-            return ReInitStoreState(offers, upgrades, welcomes, lineage)
+            return ReInitStoreState(offers, upgrades, welcomes, lineage, predecessors, accepted, deferred, outbox, owed, links)
         }
+
+        private fun readFlag(r: TlsReader): Boolean =
+            when (r.readUint8()) {
+                0 -> false
+                1 -> true
+                else -> throw IllegalArgumentException("invalid ReInit store flag")
+            }
     }
 }

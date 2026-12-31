@@ -16,8 +16,8 @@ siblings (ReInit)". MDK: `cgka-engine/src/reinit.rs`, `marmot-app` auto upgrade.
   `authorizeCommit(..., hasUpdatePath)`, and `GroupView.groupId`/`epoch`.
 - **Codecs**: `GroupReInitV1` (the GroupContext origin and the LeafNode leaf proof,
   `MarmotReInitLeafV1`), `ReInitKeyPackageRequestV1` (kind 462, canonical JSON) and
-  `ReInitKeyPackageOfferV1` (kind 463, padded binary, base64). Mirrored MDK codec tests; no MDK
-  vectors (none are published, and this machine has no Rust toolchain to make some).
+  `ReInitKeyPackageOfferV1` (kind 463, padded binary, base64). Mirrored MDK codec tests, and since
+  the second pass MDK-run vectors both ways (below).
 - **Rules** (`GroupReInitRules`, MDK's names in the failure messages): allowed upgrades (strictly up:
   `0x0001` to `0x0020`), readiness, `validate_reinit_proposal_against_parent` (carried components
   byte-equal, `0x8004` with a rotated `nostr_group_id` and relays an admin may change, `0x8010`
@@ -48,17 +48,58 @@ siblings (ReInit)". MDK: `cgka-engine/src/reinit.rs`, `marmot-app` auto upgrade.
   runs a suite a ReInit could move a group to (`withReInitAdvertisement`): one configured for
   `0x0001` alone advertises nothing and upgrades nothing, as MDK.
 
-## Simplified against MDK (fail closed), still to do
+## Second pass: the simplifications removed (2026-12-31)
 
-- The ReInit commit does not force a `Recovering` pass; Phase 2 and the member's join wait for a
-  `Stable` predecessor instead. A competing commit that arrives after the predecessor settled is
-  not compared against the ReInit.
-- No abandonment deadline: the resumption PSK and unused offers live until the group is deleted;
-  no "successor group not received" notice, no dismissal.
-- No `accepted_reinit_welcomes` digest set (a second copy of the Welcome answers `AlreadyInGroup`),
-  and no guard refusing a non-ReInit Welcome into a successor id or naming a reinitialized origin.
-- The creator always sends the tree inline (a member follows one by reference).
-- Deferred Welcomes are held in memory; after a restart they wait for the relay to serve them again.
-- Admin requests are not re-sent; a member that never answers stalls the upgrade (as MDK's 100 %
-  readiness does).
-- Not yet run against White Noise (cell H with `WN_REINIT_AUTO_UPGRADE=1`).
+Each place the first pass differed from MDK 0.24.0, and what it does now:
+
+| Topic | MDK 0.24.0 | Now |
+|---|---|---|
+| Who may send a 462 / commit | active admin, `Stable` group | the same (`upgradeBlockerNow` adds the lifecycle rule) |
+| Answering a 462 | jitter `[5, min(60, delay_max)]` s, one owed answer per group, in memory; kept owed while not `Stable` | the same, but the owed answer is in the store (layout 2), so a one-shot `amy` that exits inside the jitter still answers on its next run (`autoUpgradeDelayMaxSecs = 0` answers at once, as `MaintenanceTiming::immediate()`) |
+| Recording a 463 | no week-left rule on receipt; newest per leaf by `sending_epoch` | the same |
+| Selecting offers | every other leaf needs a valid offer with 7 days left, under its current leaf key | `missingOffers(now)` validates each against the leaf as it is now |
+| Auto-upgrade delays | `rand[0, 900]` s before the 462 and again before the commit; 1 send per pass | the same (`PHASE_SCHEDULED`, `dueAt`) |
+| Re-requests | every 24 h; a fresh request after an epoch change or a lapsed offer during the countdown | the same |
+| Failure retry | `rand[0, delay_max]` s, at least 1 s | the same |
+| Successor group id | 16 random bytes | the same (was 32) |
+| Account-proof transition | `RequireV3Only` when the creator, every leaf and every offer carry `0x8011` | the same |
+| After the commit | a forced convergence pass (`Recovering`), then `Reinitialized` | `admitReInitForSelection` opens one; Phase 2 and joins wait for it to settle |
+| Lost to an ordinary commit | the request and candidate are cleared, the schedule starts over | the upgrade is dropped once the group moved past the commit epoch |
+| Successor Welcomes | `deliver_until = min(+7 d, KeyPackage not_after)` | the same |
+| Deferred Welcomes | durable, 8 per predecessor, 64 in all, no eviction | the same (in the store) |
+| Accepted Welcomes | `accepted_reinit_welcomes` digest set | the same |
+| Ordinary Welcome guards | no `0x8010` origin at epoch 1, no known successor or reinitialized id | `admitOrdinaryWelcome` |
+| Join checks | GroupContext extensions TLS-equal to the ReInit's | the same |
+| Abandonment | deadline `min(settled + 84 d 1 h, staged offers' not_after)` (committer) or the latest own offer's (member); PSK and offers erased | the same; the PSK is "erased" by refusing every later ReInit Welcome (see below) |
+| Successor notice | `Awaiting` -> `NotReceived` after a day (or the deadline), `Dismissed` | `successorStatus`, `dismissSuccessorNotice` |
+| Old-group traffic | dropped once settled (`Ignored{UnknownGroup}`) | dropped with a terminal marker (`RETIRED`) |
+| 462/463 delivery | the normal durable outbox | a durable outbox in the ReInit store (layout `marmot-reinit-v2`), flushed by `advance`; one sealed for an older epoch is dropped |
+| Continuity edges | `AppReInitContinuityEdge` (predecessor and successor MLS ids, `old_group_epoch`, new suite), which backups list and a restore checks against the successor's origin | `ReInitLineageLink` in the store (both ids of both groups, the origin's epoch and creator key, the suite), `reInitLinks()`; a pair stored without one is read off the successor's origin |
+| A one-shot client | n/a (MDK runs in a long-lived process) | `sendOwed()` sends the outbox and the answers due without the admin timer; `amy` calls it after every sync |
+
+MDK vectors (`marmot/tools/mdk-vector-gen/reinit`): `mdk-reinit-gen` runs three MDK clients through
+a ReInit and `MdkReInitVectorTest` follows it (request and offers byte for byte, offer validation,
+the proposal's origin, the successor's extensions, rotated routing, tree bijection and leaf
+proofs). `verify-amethyst-reinit` has MDK's codecs and OpenMLS check one of ours
+(`GroupReInitMdkParityTest.writesOurReInitForMdkToVerify`). MDK's Welcome validation is
+crate-private, so a full MDK join of our successor is left to the interop cells (154).
+
+Still different, on purpose:
+
+- **The tree always goes inline.** MDK sends it by reference only when every offer supports
+  `0xF2E1`, a Blossom endpoint exists *and* the inline Welcome does not fit the relays. The spec
+  allows inline whenever it fits; uploading is the app's (it has the Blossom client). A member
+  follows a Welcome whose tree is by reference.
+- **The predecessor's MLS state stays.** MDK drops the OpenMLS group at settlement and keeps the
+  resumption PSK in a tombstone; we keep the frozen group (the chat's history and the successor's
+  checks read it) and stop using the PSK: after the deadline, the successor joining or a dismissal,
+  no ReInit Welcome joins it. The state is in the app's encrypted store.
+- **Offers are recorded only while this device runs an upgrade.** MDK records every valid offer in
+  the engine; ours would only ever be read by our own upgrade, and a member re-sends the same
+  retained KeyPackage when asked again.
+- **The schedule is checked on every `advance`**, not on MDK's 600 s component-migration recheck.
+- **Offer lifetime:** the engine's 84 days backdated an hour, inside MDK's 84 d 1 h range.
+- **The incarnation lower bound** (`incarnation_start <= sending_epoch`) is not tracked: the leaf
+  proof is checked under the leaf's current key, so an offer from an earlier incarnation fails anyway.
+- **A second copy of a used ReInit Welcome** is not a ReInit Welcome any more (its offer is erased),
+  as on MDK, where it no longer matches a local offer.
