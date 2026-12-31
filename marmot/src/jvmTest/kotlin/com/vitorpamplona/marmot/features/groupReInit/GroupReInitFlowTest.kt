@@ -335,6 +335,75 @@ class GroupReInitFlowTest {
             )
         }
 
+    /**
+     * Interop cell 155's shape: Bob joins while running only the classical suite, so his leaf lists
+     * neither `0x0020` nor `0x8010`. He turns the suite on and his stale-leaf refresh commits a leaf
+     * that lists both; only then does Alice's auto-upgrade ask, and Bob, whose sync replays the
+     * request after answering it (its key spent), still follows into the successor.
+     */
+    @Test
+    fun aMemberThatTurnsTheSuiteOnAfterJoiningRefreshesItsLeafThenFollows() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member(suites = listOf(1))
+            classicalGroup(alice, bob)
+            assertNotNull(alice.manager.reInit.upgradeBlocker(g), "bob's leaf does not list 0x0020")
+            assertTrue(
+                alice.manager.reInit
+                    .advance()
+                    .isEmpty(),
+            )
+
+            bob.manager.supportedCiphersuites = listOf(1, pq.id)
+            var mark = bus.size
+            // As `amy marmot pq-key refresh` runs it: the first pass draws the delay, the second is past it.
+            assertEquals(listOf(g), bob.manager.refreshStaleLeaves() + bob.manager.refreshStaleLeaves(now = Long.MAX_VALUE / 2))
+            alice.sync(mark)
+            assertEquals(
+                bob.manager.groupManager
+                    .getGroup(g)!!
+                    .epoch,
+                alice.manager.groupManager
+                    .getGroup(g)!!
+                    .epoch,
+            )
+            assertNull(alice.manager.reInit.upgradeBlocker(g), "bob's refreshed leaf lists 0x0020 and 0x8010")
+
+            mark = bus.size
+            assertEquals(listOf(g), alice.manager.reInit.advance(), "the request")
+            val request = bus.drop(mark).single()
+            bob.sync(mark)
+            val offer = bus.drop(mark + 1).single()
+            assertFalse(bob.manager.ingest(request) is MarmotIngestResult.Message, "a replayed request is never a message")
+            assertTrue(bus.last() === offer, "nor is it answered twice")
+            alice.sync(mark + 1)
+            assertTrue(
+                alice.manager.reInit
+                    .missingOffers(g)
+                    .isEmpty(),
+            )
+
+            mark = bus.size
+            assertEquals(listOf(g), alice.manager.reInit.advance(), "commits once every offer is in")
+            bob.sync(mark)
+            alice.settle()
+            bob.settle()
+            assertEquals(listOf(g), alice.manager.reInit.advance(), "then creates the successor")
+            val successor = assertNotNull(alice.manager.reInit.successorOf(g))
+            val welcome =
+                alice.manager.reInit
+                    .pendingWelcomes()
+                    .single()
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcome.giftWrapEvent))
+            assertEquals(successor, bob.manager.reInit.successorOf(g))
+            assertEquals(
+                pq.id,
+                bob.manager.groupManager
+                    .getGroup(successor)!!
+                    .cipherSuite.id,
+            )
+        }
+
     @Test
     fun theAutoUpgradeTiersPickWhichGroupsStart() =
         runBlocking<Unit> {
