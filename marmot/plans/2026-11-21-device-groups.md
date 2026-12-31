@@ -457,6 +457,43 @@ listed and removed between two passes leaves no key (its `RemovedSlot` claims st
   removal. Frozen in `theLifecycleRecordRoundTripsAndKeepsItsLayout`. `DeviceGroupTrust` is unchanged (still
   version 3).
 
+## Sign-in monitoring, the compromise warning, device settings (MDK 0.24.0 gap, 2026-12-30)
+
+Against MDK 0.24.0 (`marmot-app/src/client/sign_ins.rs`, `compromise_warning.rs`, `device_renames.rs`,
+`marmot-session/src/runtime/own_slot.rs`) and `device-group.md` "New sign-ins", "A KeyPackage the device did
+not make", "Rejections", "Device settings".
+
+| Gap | Now |
+|---|---|
+| Sign-in evidence read only `d` and `created_at`, ignored kind 5s | **done**: `DeviceGroupSignIns.check(Read, now)` takes every kind 30443 and kind 5 the read returned. Evidence is each slot's newest publication that is valid, current profile and not deleted (`KeyPackageUtils.rankedCandidates`, deletions by `e` and by `a`, secondary slots covered by their primary's `a`), grouped into logical devices (`logicalDevices`, plus a secondary slot pairing with an already listed sign-in), and it counts only when one of its publications is fresh (30 days). The first check still records every slot of the read, valid or not. |
+| Secondary-slot suppression ignored the leaf's ciphersuites | **done**: a `cs != 0x0001` slot derived from a roster device's slot counts as that device only when its device-group leaf lists `cs` (`leafCiphersuites`, now `internal`); one derived from a rejected slot (roster or own) counts as rejected. |
+| The list lived in memory and was replaced by each check | **done**: `SignInBook` v1 (below) in a `DeviceGroupSignInStore`. Entries keep client, appeared-at, last-seen, before-this-device, Not now, dismissed, and the signed-in mark, which only a complete read (`Read.complete`) changes. `Listed.state`: `PROMPT`, `NOT_NOW`, `LINKED_ELSEWHERE`, `REJECTED_ELSEWHERE` (dismissable; listed again once the roster drops the answer), `REJECTED`; a slot this device linked is never listed; `previouslyLinkedHere` from a made approval the roster no longer lists. |
+| Checks every 15 min, no jitter, no nudges | **done**: `SignInCheckSchedule`: 5–45 s after start, then 6 h + 0–30 min; 10 min + 0–2 after a read no relay answered; 1 h + 0–10 min after an incomplete one; `nudge` at most once a minute, nothing before the first check. Memory only, as MDK. |
+| A KeyPackage this device did not make (`OWN` whatever the slot held) | **done**: a publication in this device's primary slot, or a secondary slot derived from it, is this device's when its leaf signs with a key the device holds or held (`KeyPackageRotationManager.heldSignatureKeys`, remembered by SHA-256 for 7,261,200 s in the book). Otherwise `OwnSlotAction.republish` names the suites to publish anew (announced first, as any), `deleteById` the ones dated past `MAX_FUTURE_SKEW_SECONDS`, and, if it is a valid current-profile KeyPackage, the compromise warning gains a `FOREIGN_KEY_PACKAGE` item (by `KeyPackageRef`). A copy of this device's own KeyPackage never warns. An emptied slot (a complete read finds no current KeyPackage of this device there) is refilled at most once a day (`SLOT_REFILL_MIN_AGE_SECS`), and with a device group only while its roster lists this device; a new book waits a day first. Merged across relays: MDK reads the own slot per relay; this reads the account's KeyPackages once, so a relay that alone lost the slot is not noticed. |
+| No compromise warning | **done**: `compromiseWarning(now)` gathers every `not_me` rejection (this device's and its trusted roster's) and every foreign KeyPackage found; `dismissCompromiseWarning` marks all as seen on this device only. The first roster a device trusts counts its rejections as seen when they were made no later than the device's own `linked_at` (read from the roster, so a gather after a later rejection still tells them apart; a founder's roster has only its own); its own rejections always warn. An unseen rejection that no longer stands leaves; a seen foreign KeyPackage is kept 7,261,200 s. |
+| Settings could not be edited | **done**: `stageDeviceSettings(slot, addToAllChats?, bringHistory?, keepWhileInactive?)`: each given bit, the rest as the roster holds them under the lock; kept and recovered exactly like a rename (`KeptEdit.settings`, which `stageEditRecovery` now re-applies). A label-only rename still keeps no settings. |
+| The received inventory was memory only | **done**: `ReceivedInventory` v1 in `MarmotDeviceGroupManager.inventoryStore` (set before `start`), saved on every change and cleared on reset and move. |
+
+Tests: `DeviceGroupSignInsTest` (evidence, first check, deletions/stale/invalid, signed-out marks and restart,
+the planted KeyPackage, refill, the warning and its baseline, linked elsewhere, leaf-suite suppression,
+settings, the schedule, frozen bytes). Amethyst wires it in `MarmotDevices` (see its plan).
+
+**Persisted formats added this pass:**
+
+- `SignInBook` version 1 (`features/deviceGroup/DeviceGroupSignIns.kt`): `uint8 version = 1; EntryV1 entries<V>;
+  WarningV1 warning<V>; optional<opaque<V>> baseline_group; HeldV1 held_keys<V>; uint64 last_refill`, with
+  `EntryV1 = opaque slot[32]; opaque client<V>; uint64 appeared_at; uint64 last_seen_at; uint8 flags` (0x01
+  before this device, 0x02 signed in, 0x04 not now, 0x08 dismissed), `WarningV1 = uint8 reason (1 rejected
+  sign-in, 2 foreign KeyPackage); opaque slot[32]; optional<opaque<V>> key_package_ref; uint64 occurred_at;
+  uint64 seen_at` (0 unseen), `HeldV1 = opaque sha256[32]; uint64 seen_at`. Lists the account's devices:
+  encrypt at rest. Frozen in `theSignInBookKeepsItsLayout`.
+- `ReceivedInventory` version 1 (`features/deviceGroup/ReceivedInventory.kt`): `uint8 version = 1; uint64
+  revision; uint64 total; uint64 closed; uint64 expires_at; opaque tokens<V>` (each `opaque token<V>`). Frozen in
+  `theReceivedInventoryKeepsItsLayout`.
+
+Not done: the per-relay own-slot read (above); a Welcome naming another KeyPackage of the account is only a
+nudge where the app calls `nudge` (Amethyst does not see those Welcomes yet).
+
 ## Backups pass: recovery key, archives and the pointer (2026-12-30, branch `agent/mdgap-backups`)
 
 `features/account-sync.md` "Backups", `transports/nostr.md` "Backup pointer" and the account entry of
@@ -493,7 +530,7 @@ secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in
 - What the archive carries is the spec's: chat bundles and the `read`, `pin`, `mute` and `archive` items. Invitation
   decisions (`MarmotInvitationState`) are excluded by the spec, and `DeviceGroupTrust`, `DeviceGroupEpochClaims` and
   `DeviceGroupMembership` are this device's own records, not account state a backup restores; so are
-  `DeviceGroupLifecycle` and the `MarmotReInitStore` state. Archives hold no secrets beyond the bundles, so no erased
+  `DeviceGroupLifecycle`, the `MarmotReInitStore` state, `SignInBook`, `ReceivedInventory` and `DeviceNotices`. Archives hold no secrets beyond the bundles, so no erased
   `resumption_psk_secret` enters one (`account-sync.md` "Continuity across ReInit").
 - ReInit: a backup holds only active chats, and restore imports only into chats this device is a member of, so the
   history of a `Reinitialized` predecessor (`old_group_id`) is neither written nor restored. The spec allows (MAY)

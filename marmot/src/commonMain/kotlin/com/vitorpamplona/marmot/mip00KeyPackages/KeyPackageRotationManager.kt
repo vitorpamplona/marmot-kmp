@@ -1108,6 +1108,19 @@ class KeyPackageRotationManager(
     suspend fun hasActiveKeyPackages(): Boolean = mutex.withLock { activeBundles.isNotEmpty() }
 
     /**
+     * The LeafNode signature keys of every KeyPackage this device still holds, active or retained
+     * (`features/device-group.md`, "A KeyPackage the device did not make": a KeyPackage whose leaf
+     * signs with one of them is this device's, wherever it was published). Public keys only.
+     */
+    suspend fun heldSignatureKeys(): List<ByteArray> =
+        mutex.withLock {
+            (activeBundles.values + retainedBundles.values).map {
+                it.keyPackage.leafNode.signatureKey
+                    .copyOf()
+            }
+        }
+
+    /**
      * Rotate a consumed slot: generate a new KeyPackage for the same d-tag.
      *
      * @param identity the user's identity bytes

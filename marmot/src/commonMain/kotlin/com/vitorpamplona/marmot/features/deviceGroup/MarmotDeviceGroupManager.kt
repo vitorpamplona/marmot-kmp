@@ -254,6 +254,38 @@ class MarmotDeviceGroupManager internal constructor(
     private var inventoryExpiresAt: Long = 0
 
     /**
+     * Where the received post-link inventory survives a restart; null keeps it in memory. Set once,
+     * before [start].
+     */
+    @Volatile
+    var inventoryStore: ReceivedInventoryStore? = null
+
+    private suspend fun loadInventory() {
+        val stored =
+            try {
+                inventoryStore?.load()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not read the received chat inventory", e)
+                null
+            } ?: return
+        inventory = Triple(stored.revision, stored.total, stored.tokens.toMutableSet())
+        inventoryClosed = stored.closed
+        inventoryExpiresAt = stored.expiresAt
+    }
+
+    private suspend fun saveInventory() {
+        val store = inventoryStore ?: return
+        val inv = inventory
+        try {
+            store.save(inv?.let { ReceivedInventory(it.first, it.second, inventoryClosed, inventoryExpiresAt, it.third.toSet()) })
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "could not save the received chat inventory", e)
+        }
+    }
+
+    /**
      * Loads the trust record, resolves this device's slot (its primary KeyPackage `d`), and makes the
      * KeyPackages it mints carry its device tag.
      */
@@ -271,6 +303,7 @@ class MarmotDeviceGroupManager internal constructor(
         loadEpochClaims()
         m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
         loadWork()
+        loadInventory()
         loadOutbox()
         if (outbox.isNotEmpty()) outboxDirtyForCallback = true
         reconcilePendingDeclines()
@@ -537,7 +570,7 @@ class MarmotDeviceGroupManager internal constructor(
      * `capabilities.ciphersuites`, by slot (`features/device-group.md`, "Private KeyPackages": the
      * suites a sibling's stock is tracked for).
      */
-    private suspend fun leafCiphersuites(): Map<HexKey, List<Int>> {
+    internal suspend fun leafCiphersuites(): Map<HexKey, List<Int>> {
         val roster = roster() ?: return emptyMap()
         val view = deviceGroup()?.view() ?: return emptyMap()
         val out = HashMap<HexKey, List<Int>>()
@@ -1183,21 +1216,57 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun stageRename(
         slot: HexKey,
         label: String,
+    ): Staged? = stageEdit(slot, label, null)
+
+    /**
+     * A user's change of [slot]'s settings, its own entry included (`Devices`, "Device settings"):
+     * each given value replaces its bit, every other bit and field as the roster holds it now. Null
+     * when nothing changes. Kept and recovered like a rename ([stageEditRecovery]). Publish, then
+     * [applyStaged].
+     */
+    suspend fun stageDeviceSettings(
+        slot: HexKey,
+        addToAllChats: Boolean? = null,
+        bringHistory: Boolean? = null,
+        keepWhileInactive: Boolean? = null,
+    ): Staged? =
+        stageEdit(slot, null) { held ->
+            var settings = held
+
+            fun set(
+                bit: Int,
+                on: Boolean?,
+            ) {
+                if (on != null) settings = if (on) settings or bit else settings and bit.inv()
+            }
+            set(DeviceEntryV1.ADD_TO_ALL_CHATS, addToAllChats)
+            set(DeviceEntryV1.BRING_HISTORY, bringHistory)
+            set(DeviceEntryV1.KEEP_WHILE_INACTIVE, keepWhileInactive)
+            settings
+        }
+
+    /** A rename ([label]) or a settings change ([settings], from the settings the roster holds) of [slot], kept for recovery. */
+    private suspend fun stageEdit(
+        slot: HexKey,
+        label: String?,
+        settings: ((Int) -> Int)?,
     ): Staged? =
         lock.withLock {
             val entry = checkNotNull(roster()?.device(slot)) { "The roster does not list that device" }
             loadWork()
-            // MDK `edit_linked_device`: a rename waits while the device group cannot take a Commit of
+            // MDK `edit_linked_device`: an edit waits while the device group cannot take a Commit of
             // this device, and a lost edit of the slot is resolved against the roster first.
             requireDeviceGroupTakesCommit()
-            if (entry.label == label) {
-                // The roster already reads as the user wants: an earlier lost edit to another label is cancelled.
+            val wantLabel = label ?: entry.label
+            val wantSettings = settings?.invoke(entry.settings) ?: entry.settings
+            if (entry.label == wantLabel && entry.settings == wantSettings) {
+                // The roster already reads as the user wants: an earlier lost edit to another value is cancelled.
                 if (edits.removeAll { it.slot == slot && entry.renameId !in it.written }) saveWork()
                 return@withLock null
             }
             val renameId = RandomInstance.bytes(DeviceRosterV1.RENAME_ID_SIZE).toHexKey()
-            val renamed = entry.copy(label = label, renameId = renameId)
-            val staged = stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(renamed)))
+            val edited = entry.copy(label = wantLabel, settings = wantSettings, renameId = renameId)
+            val staged = stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(edited)))
             if (!workLoaded) return@withLock staged
             val earlier = edits.firstOrNull { it.slot == slot }
             val replaced = LinkedHashSet<HexKey>()
@@ -1212,7 +1281,9 @@ class MarmotDeviceGroupManager internal constructor(
                 replaced.add(it)
             }
             edits.removeAll { it.slot == slot }
-            edits.add(DeviceGroupWork.KeptEdit(slot, label, null, listOf(renameId), replaced.toList().takeLast(MAX_KEPT_RENAME_IDS)))
+            // A label-only rename never invents settings: its kept edit has none.
+            val keptSettings = if (settings != null) wantSettings else earlier?.settings
+            edits.add(DeviceGroupWork.KeptEdit(slot, wantLabel, keptSettings, listOf(renameId), replaced.toList().takeLast(MAX_KEPT_RENAME_IDS)))
             saveWork()
             return@withLock staged
         }
@@ -1248,7 +1319,7 @@ class MarmotDeviceGroupManager internal constructor(
                     id in edit.written -> {}
 
                     id in edit.replaced -> {
-                        if (entry.label != edit.label && again == null) again = edit to entry
+                        if ((entry.label != edit.label || (edit.settings != null && entry.settings != edit.settings)) && again == null) again = edit to entry
                     }
 
                     else -> {
@@ -1266,7 +1337,7 @@ class MarmotDeviceGroupManager internal constructor(
             edits[edits.indexOf(edit)] = edit.copy(written = (edit.written + renameId).takeLast(MAX_KEPT_RENAME_IDS))
             saveWork()
             Log.d(TAG) { "a rename of ${edit.slot.take(8)} lost a fork; making it again" }
-            return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(label = edit.label, renameId = renameId))))
+            return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(label = edit.label, settings = edit.settings ?: entry.settings, renameId = renameId))))
         }
 
     /** The user edits this device keeps for recovery, by slot and label (for tests and diagnostics). */
@@ -1647,6 +1718,7 @@ class MarmotDeviceGroupManager internal constructor(
         inventory = null
         inventoryClosed = 0
         inventoryExpiresAt = 0
+        saveInventory()
         // The old roster's keys read tags under the old group's leaf tag key: none applies here.
         resetLifecycle()
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
@@ -1765,6 +1837,7 @@ class MarmotDeviceGroupManager internal constructor(
             inventory = null
             inventoryClosed = 0
             inventoryExpiresAt = 0
+            saveInventory()
             refreshedAt = null
         }
     }
@@ -3900,10 +3973,11 @@ class MarmotDeviceGroupManager internal constructor(
             inventory = Triple(page.revision, page.total, page.chats.toMutableSet())
             inventoryClosed = page.closed
             inventoryExpiresAt = page.expiresAt
+            saveInventory()
         } else if (page.revision == current.first) {
             // Pages of one revision agree on total, closed and deadline; a page that does not is dropped.
             if (page.total != current.second || page.closed != inventoryClosed || page.expiresAt != inventoryExpiresAt) return
-            current.third.addAll(page.chats)
+            if (current.third.addAll(page.chats)) saveInventory()
         }
     }
 
