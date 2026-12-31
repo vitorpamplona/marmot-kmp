@@ -519,13 +519,16 @@ secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in
 **Not done:**
 
 - MDK's index v2 with ReInit lineage (mdk#3976) is not in the spec; such an index is refused, not read.
+  (Done in the second backups pass, below.)
 - Small state is written into the backup but not applied on restore (the spec leaves its merge to the
-  account-sync small-state rules, which restore does not run yet).
+  account-sync small-state rules, which restore does not run yet). MDK 0.24.0 does the same: see the
+  second backups pass.
 - Each blob is recorded in the ledger once its upload lands (and a pending backup is abandoned, its blobs condemned,
   when its head never uploaded or no relay took it within 24 hours), so only a process death between an upload
   landing and that ledger write leaves an orphan blob on the server that nothing deletes.
 - No archive produced by MDK has been opened here: only the spec's key and codec vectors are imported. A
-  cross-implementation archive vector from `mdk-vector-gen` is the next interop step.
+  cross-implementation archive vector from `mdk-vector-gen` is the next interop step. (Done in the second
+  backups pass, below.)
 - The UI hint that a backup may hold history this device has not seen (before a restore) is not shown.
 - What the archive carries is the spec's: chat bundles and the `read`, `pin`, `mute` and `archive` items. Invitation
   decisions (`MarmotInvitationState`) are excluded by the spec, and `DeviceGroupTrust`, `DeviceGroupEpochClaims` and
@@ -535,6 +538,26 @@ secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in
 - ReInit: a backup holds only active chats, and restore imports only into chats this device is a member of, so the
   history of a `Reinitialized` predecessor (`old_group_id`) is neither written nor restored. The spec allows (MAY)
   restoring it beside `new_group_id` through the retained `ReInitInfo`; not done.
+
+
+## Second backups pass: MDK archive vectors and ReInit lineage (2026-12-31, branch `agent/mdgap-backups2`)
+
+| Piece | Now |
+|---|---|
+| MDK vectors | **done** (`marmot/tools/mdk-vector-gen/backup/`, `MdkBackupVectorsTest`): MDK 0.24.0's own `backup_archive.rs` writer and its restore planner (`plan_blobs`, `lineage_to_member`), run as a test module in a scratch clone at the tag, write two real backups under 24 v2 words (the newer one a `v: 2` index with a `ReInit`, a blob whose events all expired, a chat the reader is not in) and one under 12 v1 words: words, blobs, pointer `d` tag and content, and what MDK reads and restores. marmot-kmp must read every pointer, index, bundle and small-state blob byte for byte as MDK does and import what MDK imports. The other way, `OursBackupVectorWriter` has `MarmotBackups.writeIfDue` write the same shapes and MDK reads them (`ours-read-by-mdk-0.24.0.json`). |
+| Index v2 | **done** (`BackupArchives.kt`): `ReInitLink`, `BackupIndex.lineage`; `v: 2` exactly when the index carries a non-empty `lineage` that forms chains (MDK `links_form_chains`), `v: 1` with none. The writer lists the `ReInit`s `BackupHost.reInitLinks` holds between the chats it backs up (MDK `backup_lineage`). |
+| Restore through a ReInit | **done** in the library: a chat this device does not belong to restores into the first chat after it on the `ReInit`s it holds, then the index's for groups it holds no link of (MDK `accept_restore_head`), through `BackupHost.importBundle(chat, bundle, lineage)`, which must check the last link against the group's own origin. A blob whose events all expired is not fetched (MDK `plan_blobs`). |
+| Blossom server form | **fixed**: the writer named a server without its trailing `/` (`https://cdn.example`); MDK checks the WHATWG form (`https://cdn.example/`) and refused the whole pointer (`backup_format`). `BackupArchives.normalizeServer`. The reader still takes both forms. |
+| Small state on restore | **unchanged, as MDK**: MDK 0.24.0 keeps the optional small-state blob unused on restore (`backup_restore.rs`, its `AGENTS.md`: "Keep the optional small-state archive unused"; `open_backup_small_state` is test-only) and its restore test checks the reader's small state is untouched. `aRestoreLeavesTheSmallStateBlobUnread` pins that here. |
+
+**Not done:**
+
+- `DeviceGroupBackupHost` holds no `ReInit` links (`MarmotGroupReInit` keeps its lineage by Nostr group id,
+  without the old epoch or the successor's origin), so in Amethyst a restore through a `ReInit` is refused and
+  the writer lists no lineage; wiring it needs that record (a store change in the ReInit pass).
+- MDK also backs up a held predecessor of a chat (`backup_chats` adds them); `MarmotDeviceGroupManager.backupChats`
+  lists active groups only.
+- History deliveries name Blossom servers the same way (`HistoryDelivery` `blossom`), unchecked against MDK's form here.
 
 ## Delivery pass: durable sends, link follow-up, KeyPackage publishing (2026-12-30)
 

@@ -73,9 +73,14 @@ kotlin {
     // (browser tests fetch them from Karma, karma.config.d/resources.js).
     val resourcesRoot = project.file("src/commonTest/resources").absolutePath
 
+    // `-PbackupVectorsOut=<file>` has OursBackupVectorWriter write marmot-kmp's backups for MDK to read
+    // (marmot/tools/mdk-vector-gen/backup/gen.sh).
+    val backupVectorsOut = providers.gradleProperty("backupVectorsOut").orNull
+
     tasks.withType<Test>().configureEach {
         maxHeapSize = "4g"
         environment("TEST_RESOURCES_ROOT", resourcesRoot)
+        backupVectorsOut?.let { systemProperty("marmot.backupVectorsOut", it) }
     }
 
     tasks.withType<KotlinNativeTest>().configureEach {

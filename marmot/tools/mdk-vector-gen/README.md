@@ -79,6 +79,12 @@ The engine moved to vitorpamplona/mls-kmp, and so did this vector and the
 checked out beside this repo. The generator stays here, in one crate with
 `marmot-profile-gen`, because both must track the same MDK OpenMLS pin.
 
+### `backup/` → `marmot/backups/`
+
+Account-sync backups, written and read by MDK's own `marmot-app` code rather than this crate's
+OpenMLS pin: `backup/gen.sh` runs `backup/backup_vectors.rs` as a test module inside a scratch
+clone of MDK at its release tag. See `backup/README.md`.
+
 ### `emit-joiner-kp`, `verify-amethyst`
 
 Debug helpers for driving one side of a join by hand.
