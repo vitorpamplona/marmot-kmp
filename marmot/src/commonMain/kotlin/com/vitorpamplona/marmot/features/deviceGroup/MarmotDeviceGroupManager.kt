@@ -2074,6 +2074,7 @@ class MarmotDeviceGroupManager internal constructor(
                 pendingKeyPackageRequests.clear()
                 rewindBroadcastPending = false
                 broadcastRequestPending = false
+                blobRetries.clear()
                 imported.clear()
                 workResetGeneration++
                 workLoaded = true
@@ -4574,7 +4575,8 @@ class MarmotDeviceGroupManager internal constructor(
                     attachmentKeys.isNotEmpty() ||
                     pendingKeyPackageRequests.isNotEmpty() ||
                     rewindBroadcastPending ||
-                    broadcastRequestPending
+                    broadcastRequestPending ||
+                    blobRetries.isNotEmpty()
             if (work != null) {
                 work.owed.forEach { owed ->
                     if (owedHistories.none { it.chat == owed.chat && it.slot == owed.slot }) owedHistories.add(owed)
@@ -4605,6 +4607,7 @@ class MarmotDeviceGroupManager internal constructor(
                 }
                 rewindBroadcastPending = rewindBroadcastPending || work.rewindBroadcastPending
                 broadcastRequestPending = broadcastRequestPending || work.broadcastRequestPending
+                work.blobFetches.forEach { if (it.ciphertextSha256 !in blobRetries) blobRetries[it.ciphertextSha256] = it.attempts to it.dueAt }
             }
             while (keptDeliveries.size > MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
             while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
@@ -4663,7 +4666,7 @@ class MarmotDeviceGroupManager internal constructor(
             pendingKeyPackageRequests = pendingKeyPackageRequests.toList(),
             rewindBroadcastPending = rewindBroadcastPending,
             broadcastRequestPending = broadcastRequestPending,
-        )
+        ).withBlobFetches(blobRetries.map { (hash, retry) -> DeviceGroupWork.BlobFetch(hash, retry.first, retry.second) }.sortedBy { it.ciphertextSha256 })
 
     private suspend fun saveWorkStrict() {
         check(workLoaded) { "cannot strictly save device-group work before initial load succeeds" }
@@ -5140,7 +5143,7 @@ class MarmotDeviceGroupManager internal constructor(
                         keptDeliveries.mapNotNull { kept ->
                             if (roster.device(kept.delivery.from) == null || nostrIdOf(kept.delivery.chat) == null || kept.ciphertext != null) {
                                 null
-                            } else if ((blobRetries[kept.content]?.second ?: 0L) > now) {
+                            } else if ((blobRetries[kept.hash.toHexKey()]?.second ?: 0L) > now) {
                                 // A blob whose fetch failed waits out its backoff (MDK retries a failed fetch later, not every pass).
                                 null
                             } else {
@@ -5149,6 +5152,7 @@ class MarmotDeviceGroupManager internal constructor(
                         }
                     gen to targets
                 } ?: return@withLock
+            val retriesBefore = HashMap(blobRetries)
 
             val (gen, targets) = fetchPlan
             val fetched = HashMap<String, ByteArray>()
@@ -5157,15 +5161,18 @@ class MarmotDeviceGroupManager internal constructor(
                 if (bytes != null) {
                     fetched[target.content] = bytes
                 } else if (historyBlobFetcher != null) {
-                    val failures = (blobRetries[target.content]?.first ?: 0) + 1
-                    blobRetries[target.content] = failures to now + blobRetryDelay(failures)
+                    val hash = target.hash.toHexKey()
+                    val failures = (blobRetries[hash]?.first ?: 0) + 1
+                    blobRetries[hash] = failures to now + blobRetryDelay(failures)
                 }
             }
 
             lock.withLock {
                 if (workResetGeneration != gen) return@withLock
-                fetched.keys.forEach { blobRetries.remove(it) }
-                blobRetries.keys.retainAll(keptDeliveries.mapTo(HashSet()) { it.content })
+                keptDeliveries.forEach { if (it.content in fetched) blobRetries.remove(it.hash.toHexKey()) }
+                blobRetries.keys.retainAll(keptDeliveries.mapTo(HashSet()) { it.hash.toHexKey() })
+                // MDK keeps the backoff with the parked delivery: a restart must not fetch at once again.
+                if (blobRetries != retriesBefore) saveWork()
                 if (fetched.isNotEmpty()) {
                     for (kept in keptDeliveries) {
                         if (kept.ciphertext == null) kept.ciphertext = fetched[kept.content]
@@ -5217,8 +5224,8 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     /**
-     * Per kept Blossom delivery (by its content): the fetches that failed in a row and when the next
-     * may run. In memory: a restart tries each once more at once.
+     * Per kept Blossom delivery (by its ciphertext's SHA-256): the fetches that failed in a row and
+     * when the next may run. Saved in the work record (version 3), as MDK keeps it.
      */
     private val blobRetries = HashMap<String, Pair<Int, Long>>()
 

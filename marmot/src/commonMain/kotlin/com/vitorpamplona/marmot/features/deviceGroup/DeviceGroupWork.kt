@@ -33,10 +33,10 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * labels it may have to make again after a lost fork, the attachment keys imported histories
  * brought, and inbound answers/re-broadcasts waiting for room in a full device-group outbox.
  *
- * Persisted format (API): [encode] / [decode], version 1 or 2, in the Marmot binary profile:
+ * Persisted format (API): [encode] / [decode], version 1, 2 or 3, in the Marmot binary profile:
  *
  * ```text
- * uint8 version = 1 | 2;
+ * uint8 version = 1 | 2 | 3;
  * OwedV1 owed<V>;    OwedV1 = opaque chat<V> (the chat's Nostr group id); opaque slot[32]; uint64 owed_at
  * KeptV1 kept<V>;    KeptV1 = opaque content<V> (the kind 473 content, UTF-8); opaque key[32];
  *                             opaque ciphertext_sha256[32]; uint64 read_at
@@ -47,6 +47,8 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * PendingKpV2 pending_kp<V>; PendingKpV2 = opaque sender_slot[32]; opaque request_event_id[32];
  *                                          uint16 want; uint16 ciphersuite; uint64 requested_at
  * uint8 flags;               // bit 0 = rewindBroadcastPending, bit 1 = broadcastRequestPending
+ * // Version 3 only (written only when a Blossom fetch is backing off; version 2's fields come first):
+ * FetchV3 fetches<V>;        FetchV3 = opaque ciphertext_sha256[32]; uint16 attempts; uint64 due_at
  * ```
  *
  * It holds bundle keys and attachment keys: a store MUST encrypt it at rest.
@@ -60,6 +62,7 @@ class DeviceGroupWork(
     private var _pendingKeyPackageRequests: List<PendingKeyPackageRequest> = emptyList()
     private var _rewindBroadcastPending: Boolean = false
     private var _broadcastRequestPending: Boolean = false
+    private var _blobFetches: List<BlobFetch> = emptyList()
 
     /**
      * Inbound private KeyPackage requests waiting for room in a full device-group outbox.
@@ -77,6 +80,16 @@ class DeviceGroupWork(
     /** Whether a sibling's broadcast request is still waiting for room in the outbox. */
     val broadcastRequestPending: Boolean
         get() = _broadcastRequestPending
+
+    /**
+     * The Blossom fetches of kept deliveries that failed, by ciphertext: how many in a row and when the
+     * next may run (MDK's `history_deliveries_parked.fetch_attempts`, `fetch_due_at`).
+     */
+    val blobFetches: List<BlobFetch>
+        get() = _blobFetches
+
+    /** This record with [blobFetches] replaced. */
+    fun withBlobFetches(blobFetches: List<BlobFetch>): DeviceGroupWork = copy().also { it._blobFetches = blobFetches }
 
     constructor(
         owed: List<OwedHistory>,
@@ -114,7 +127,7 @@ class DeviceGroupWork(
             pendingKeyPackageRequests = pendingKeyPackageRequests,
             rewindBroadcastPending = rewindBroadcastPending,
             broadcastRequestPending = broadcastRequestPending,
-        )
+        ).also { it._blobFetches = _blobFetches }
 
     fun withDeferredOutbox(
         pendingKeyPackageRequests: List<PendingKeyPackageRequest> = this.pendingKeyPackageRequests,
@@ -129,7 +142,7 @@ class DeviceGroupWork(
             pendingKeyPackageRequests = pendingKeyPackageRequests,
             rewindBroadcastPending = rewindBroadcastPending,
             broadcastRequestPending = broadcastRequestPending,
-        )
+        ).also { it._blobFetches = _blobFetches }
 
     override fun equals(other: Any?): Boolean =
         this === other ||
@@ -141,7 +154,8 @@ class DeviceGroupWork(
                     attachmentKeys == other.attachmentKeys &&
                     pendingKeyPackageRequests == other.pendingKeyPackageRequests &&
                     rewindBroadcastPending == other.rewindBroadcastPending &&
-                    broadcastRequestPending == other.broadcastRequestPending
+                    broadcastRequestPending == other.broadcastRequestPending &&
+                    blobFetches == other.blobFetches
             )
 
     override fun hashCode(): Int {
@@ -152,6 +166,7 @@ class DeviceGroupWork(
         result = 31 * result + pendingKeyPackageRequests.hashCode()
         result = 31 * result + rewindBroadcastPending.hashCode()
         result = 31 * result + broadcastRequestPending.hashCode()
+        result = 31 * result + blobFetches.hashCode()
         return result
     }
 
@@ -159,7 +174,14 @@ class DeviceGroupWork(
         "DeviceGroupWork(owed=$owed, kept=$kept, edits=$edits, attachmentKeys=$attachmentKeys, " +
             "pendingKeyPackageRequests=$pendingKeyPackageRequests, " +
             "rewindBroadcastPending=$rewindBroadcastPending, " +
-            "broadcastRequestPending=$broadcastRequestPending)"
+            "broadcastRequestPending=$broadcastRequestPending, blobFetches=$blobFetches)"
+
+    /** A failed Blossom fetch of the kept delivery whose ciphertext hashes to [ciphertextSha256]. */
+    data class BlobFetch(
+        val ciphertextSha256: HexKey,
+        val attempts: Int,
+        val dueAt: Long,
+    )
 
     /** A chat's history this device owes the sibling in [slot], since [owedAt]. */
     data class OwedHistory(
@@ -221,9 +243,18 @@ class DeviceGroupWork(
     }
 
     fun encode(): ByteArray {
-        val hasV2 = pendingKeyPackageRequests.isNotEmpty() || rewindBroadcastPending || broadcastRequestPending
+        val hasV3 = blobFetches.isNotEmpty()
+        val hasV2 = hasV3 || pendingKeyPackageRequests.isNotEmpty() || rewindBroadcastPending || broadcastRequestPending
         val w = TlsWriter()
-        w.putUint8(if (hasV2) VERSION_V2 else VERSION)
+        w.putUint8(
+            if (hasV3) {
+                VERSION_V3
+            } else if (hasV2) {
+                VERSION_V2
+            } else {
+                VERSION
+            },
+        )
         w.putOpaqueVarInt(
             TlsWriter()
                 .also { a ->
@@ -293,12 +324,25 @@ class DeviceGroupWork(
             if (broadcastRequestPending) flags = flags or FLAG_BROADCAST_REQUEST
             w.putUint8(flags)
         }
+        if (hasV3) {
+            w.putOpaqueVarInt(
+                TlsWriter()
+                    .also { a ->
+                        blobFetches.forEach {
+                            a.putBytes(it.ciphertextSha256.hexToByteArray())
+                            a.putUint16(it.attempts.coerceIn(0, 0xffff))
+                            a.putUint64(it.dueAt)
+                        }
+                    }.toByteArray(),
+            )
+        }
         return w.toByteArray()
     }
 
     companion object {
         const val VERSION = 1
         const val VERSION_V2 = 2
+        const val VERSION_V3 = 3
 
         /**
          * Upper bound on distinct deferred `(senderSlot, ciphersuite)` KeyPackage requests.
@@ -324,7 +368,7 @@ class DeviceGroupWork(
         fun decode(bytes: ByteArray): DeviceGroupWork {
             val r = TlsReader(bytes)
             val version = r.readUint8()
-            require(version == VERSION || version == VERSION_V2) { "unknown device-group work version" }
+            require(version == VERSION || version == VERSION_V2 || version == VERSION_V3) { "unknown device-group work version" }
             val owed = ArrayList<OwedHistory>()
             TlsReader(r.readOpaqueVarInt()).let { a ->
                 while (a.hasRemaining) owed.add(OwedHistory(a.readOpaqueVarInt().toHexKey(), a.readBytes(32).toHexKey(), a.readUint64()))
@@ -354,7 +398,7 @@ class DeviceGroupWork(
             val pendingKp = ArrayList<PendingKeyPackageRequest>()
             var rewindPending = false
             var broadcastReqPending = false
-            if (version == VERSION_V2) {
+            if (version >= VERSION_V2) {
                 TlsReader(r.readOpaqueVarInt()).let { a ->
                     while (a.hasRemaining) {
                         require(pendingKp.size < MAX_PENDING_KEY_PACKAGE_REQUESTS) {
@@ -376,8 +420,14 @@ class DeviceGroupWork(
                 rewindPending = (flags and FLAG_REWIND_BROADCAST) != 0
                 broadcastReqPending = (flags and FLAG_BROADCAST_REQUEST) != 0
             }
+            val fetches = ArrayList<BlobFetch>()
+            if (version == VERSION_V3) {
+                TlsReader(r.readOpaqueVarInt()).let { a ->
+                    while (a.hasRemaining) fetches.add(BlobFetch(a.readBytes(32).toHexKey(), a.readUint16(), a.readUint64()))
+                }
+            }
             require(!r.hasRemaining) { "device-group work has trailing bytes" }
-            return DeviceGroupWork(owed, kept, edits, keys, pendingKp, rewindPending, broadcastReqPending)
+            return DeviceGroupWork(owed, kept, edits, keys, pendingKp, rewindPending, broadcastReqPending).also { it._blobFetches = fetches }
         }
     }
 }
