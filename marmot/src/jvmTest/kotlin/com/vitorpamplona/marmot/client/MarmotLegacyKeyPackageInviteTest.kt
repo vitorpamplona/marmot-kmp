@@ -21,13 +21,21 @@
 package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.mls.codec.TlsReader
+import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.LegacyKeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.runBlocking
+import kotlin.io.encoding.Base64
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
@@ -51,6 +59,35 @@ class MarmotLegacyKeyPackageInviteTest {
 
     private val relay = RelayUrlNormalizer.normalizeOrNull("wss://relay.example.com")!!
 
+    /**
+     * [mdk080] as its author would publish it today: MDK's own capabilities and extensions, on a
+     * fresh account's leaf with a current lifetime. The real one expired on 2026-12-31 and its
+     * lifetime is signed, so a group no longer admits it.
+     */
+    private suspend fun freshMdk080(): LegacyKeyPackageEvent {
+        val real = MlsKeyPackage.decodeTls(TlsReader(Base64.decode(mdk080.content)))
+        val author = NostrSignerInternal(KeyPair())
+        val fresh =
+            MlsGroup
+                .create(ByteArray(32))
+                .createKeyPackage(
+                    identity = author.pubKey.hexToByteArray(),
+                    signingKey = ByteArray(0),
+                    leafExtensions = real.leafNode.extensions,
+                    capabilities = real.leafNode.capabilities,
+                    keyPackageExtensions = real.extensions,
+                ).keyPackage
+        assertContentEquals(
+            real.leafNode.capabilities.toTlsBytes(),
+            fresh.leafNode.capabilities.toTlsBytes(),
+            "the leaf advertises exactly what MDK 0.8 does",
+        )
+        assertEquals(real.leafNode.extensions.map { it.extensionType }, fresh.leafNode.extensions.map { it.extensionType })
+        assertEquals(real.extensions.map { it.extensionType }, fresh.extensions.map { it.extensionType })
+        val tags = mdk080.tags.map { if (it[0] == "i") arrayOf("i", fresh.reference().toHexKey()) else it }.toTypedArray()
+        return author.sign(TimeUtils.now(), mdk080.kind, tags, Base64.encode(fresh.toTlsBytes()))
+    }
+
     private fun manager(signer: NostrSignerInternal) = MarmotManager(signer, SnapshotStateStore(), publisher = ACCEPTING_RELAY)
 
     @Test
@@ -61,11 +98,12 @@ class MarmotLegacyKeyPackageInviteTest {
             val gid = "c".repeat(64)
             manager.createGroup(gid, MarmotGroupData(nostrGroupId = gid, adminPubkeys = listOf(signer.pubKey), relays = listOf(relay.url)))
 
-            val (_, welcome) = manager.addMember(gid, mdk080, listOf(relay))
+            val invitee = freshMdk080()
+            val (_, welcome) = manager.addMember(gid, invitee, listOf(relay))
 
             assertNotNull(welcome, "the invitee gets a Welcome")
-            assertEquals(mdk080.pubKey, welcome.recipientPubKey)
-            assertTrue(manager.memberPubkeys(gid).any { it.pubkey == mdk080.pubKey }, "the MDK user is now a member")
+            assertEquals(invitee.pubKey, welcome.recipientPubKey)
+            assertTrue(manager.memberPubkeys(gid).any { it.pubkey == invitee.pubKey }, "the MDK user is now a member")
         }
 
     @Test
