@@ -853,11 +853,19 @@ class MarmotScenarioRunner(
                 return@forEach
             }
             val got = settled.last()
-            if (got.decisiveRule?.wireName != expected.decisiveRule) {
-                failures.add("${expected.client} settled by ${got.decisiveRule?.wireName}, expected ${expected.decisiveRule}")
+            expected.decisiveRule?.let { want ->
+                if (got.decisiveRule?.wireName != want) failures.add("${expected.client} settled by ${got.decisiveRule?.wireName}, expected $want")
             }
             expected.selectedTipEpoch?.let { want ->
                 if (got.canonicalEpoch != want) failures.add("${expected.client} settled on epoch ${got.canonicalEpoch}, expected $want")
+            }
+            expected.witnessQuorumMet?.let { want ->
+                if (got.witnessQuorumMet != want) failures.add("${expected.client} settled with witness quorum ${got.witnessQuorumMet}, expected $want")
+            }
+            // MDK's check is a floor on the selected branch's score, not an equality.
+            expected.minAppWitnessScore?.let { want ->
+                val score = got.appWitnessScore
+                if (score == null || score < want) failures.add("${expected.client} settled with app witness score $score, expected at least $want")
             }
         }
         vector.accountDevicesStates.forEach { expected ->

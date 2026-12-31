@@ -167,24 +167,14 @@ class MarmotScenarioVectorTest {
     fun leaverRemovalSecrecy() = replay("leaver-removal-secrecy.v1.json")
 
     /**
-     * `convergence-committer-selected` concludes with a `convergence_decision`
-     * — which tip the client picked, under which rule, and whether the witness
-     * quorum was met. Our convergence engine makes that decision but does not
-     * report it in those terms, so there is nothing to compare against and the
-     * runner refuses the vector rather than passing it on the observations it
-     * can check.
-     *
-     * Asserted rather than deleted so the gap stays visible: the day the engine
-     * exposes its decision, this test fails and the vector moves up to [replay].
+     * `convergence-committer-selected` concludes with a `convergence_decision`:
+     * which tip the client picked, under which rule, and whether the selected
+     * branch met the witness quorum. Two admins invite at once with no app
+     * traffic between, so neither branch has a witness and the committer
+     * tie-break settles it.
      */
     @Test
-    fun aConvergenceDecisionIsStillUnmodelled() {
-        val thrown =
-            assertFailsWith<UnsupportedScenarioOutcome> {
-                runBlocking { MarmotScenarioRunner(load("convergence-committer-selected.v1.json")).run() }
-            }
-        assertEquals("convergence_decision", thrown.outcomeType)
-    }
+    fun convergenceCommitterSelected() = replay("convergence-committer-selected.v1.json")
 
     /**
      * `marmot.group.account-devices.v1`: founders that all support it get a

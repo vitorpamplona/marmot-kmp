@@ -44,9 +44,8 @@ having compared nothing. `MarmotScenarioVectorTest.everyVectorStatesSomethingToC
 exists to make that failure loud rather than invisible.
 
 An outcome type the runner cannot evaluate raises `UnsupportedScenarioOutcome`
-and the vector is refused — `convergence-committer-selected` and the three
-account-devices races (`*-loses-to-*`, `*-wins-over-*`) are refused today for
-exactly that reason (`convergence_decision`).
+and the vector is refused. `convergence_decision` is checked on every field
+but `selected_branch_id`, MDK's own hash over its OpenMLS candidate path.
 
 ## Refreshing
 
