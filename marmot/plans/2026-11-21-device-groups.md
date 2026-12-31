@@ -552,3 +552,27 @@ Against MDK 0.24.0 and White Noise, on top of the timing pass. Tests: `DeviceGro
 | #28 KeyPackage timing | **done**: each KeyPackage is refreshed at its own point 6 to 7 days after its `not_before` (`refreshDueAt`, drawn from its KeyPackageRef, so no stored field; `refreshAgedKeyPackages`, `nextKeyPackageRefreshAt`; Amethyst's `runMarmotKeyPackageRefresher`). The 5-25 s post-Welcome replacement is the timing pass's (`publishMarmotKeyPackagesAfterWelcome`); `rotateConsumedKeyPackages` stays immediate for amy and `MarmotSyncPolicy`. |
 
 No persisted format changed in this pass.
+
+## Devices pass two: retirement, chat order, Welcome nudges, durable broadcast state (2026-12-31, branch `agent/mdgap-devices2`)
+
+Against MDK 0.24.0 (`sibling_chat_gaps.rs`, `small_state.rs`, `sign_in_checks.rs`, its storage schema).
+Tests: `DeviceGroupMembershipTest`, `MarmotWelcomeNotAddressedTest`, `DeviceGroupDeliveryTest`,
+`DeviceGroupWorkTest`, `AccountSyncTest`; in Amethyst `MarmotDevicesTest`.
+
+| Gap | MDK | Now |
+|---|---|---|
+| Unused-leaf retirement | A sibling's leaves in a chat (by device tag or `tag_signature_key`, stock KeyPackage keys only when nothing matched) are retired only when every one is KeyPackage-sourced, a heartbeat after their latest `not_after` was seen and the sibling was active an hour (`UNUSED_ADD_ACTIVITY_SECS`) later; the person's own leaves and other accounts' never; under a 458 claim, one Commit a pass. MDK rotates the leaf a join installed (post-join maintenance, 30 s jitter, 3 s a member above 10, at most 15 min). | The predicate already matched; `leavesOfDevice` now takes stock keys only as a fallback and never counts this device's leaf, and a retire needs a valid relay to send a sibling Welcome to. The real gap: we never rotated after a join, so after KeyPackage expiry plus an hour MDK siblings (and ours) retired a working leaf. `refreshStaleLeaves` now rotates a leaf still KeyPackage-sourced in every chat that requires account devices, at a random point in the post-join window (`postJoinRotationWindowSecs`). |
+| Chat-list order | Only the `pin` flag syncs (versioned LWW); the pin order is device-local and a received pin goes to the top; 477 tokens are sorted, so no order travels. Chat order matters only for the approver's post-link Adds ("in chat-list order"). | `pin` already synced both ways. Amethyst has no manual pin order, so nothing more travels; `MarmotDevices` now hands the chat list's order (`marmotRooms`) to `pacedAddNewDeviceToChats`. |
+| Sign-in nudge on a Welcome | `NotAddressedToThisDevice` (a 444 naming a KeyPackage not held, an unknown `i` ref, a 442 no key opens, an already-joined Welcome naming another KeyPackage) and a live account 30443 nudge the check: due = min(due, last + 60 s). | `MarmotManager.onWelcomeNotAddressedToThisDevice` fires on each of those ingests; `MarmotDevices` nudges `SignInCheckSchedule` once per locked step. Not done: the live 30443 nudge for another device's KeyPackage, since Amethyst does not subscribe to its account's KeyPackages from other devices (only its own publications nudge). |
+| Delivery state in memory | Persisted: `small_state_sync` (broadcast time, tip, request/answer owed), `small_state_broadcast_devices`, the parked history delivery's `fetch_due_at`/`fetch_attempts` and the owed one's upload backoff. In memory: the link follow-up timers, the secondary-KeyPackage dwell, the sibling-Welcome carrier in-flight set, heartbeat jitter. | The last broadcast (devices made for and reached, tip, ids in flight, answer and start owed) is in `AccountSyncState` v2; a failed blob fetch's backoff is in `DeviceGroupWork` v3. The in-memory items stay in memory, as MDK's. Not done: an upload backoff, which we do not have at all (a failed upload is tried again each pass). |
+
+New persisted formats (frozen by `AccountSyncTest.versionTwoLayoutIsFrozen` and
+`DeviceGroupWorkTest.aWorkRecordWithABlobFetchBackingOffUsesVersionThree`; older versions still read):
+
+- `AccountSyncState` v2: v1's fields, then `uint8 flags` (0x01 answer owed, 0x02 start broadcast owed,
+  0x04 tip known, 0x08 made-for known, 0x10 reached known); `uint64 tip`; `Device made_for<V>;
+  Device reached<V>` (`Device = opaque slot[32]; uint64 linked_at`, by slot); `opaque in_flight<V>`
+  (sorted 32-byte event ids). Always written as v2; a v1 record reads as nothing known.
+- `DeviceGroupWork` v3: v2's fields, then `FetchV3 fetches<V>`, `FetchV3 = opaque
+  ciphertext_sha256[32]; uint16 attempts; uint64 due_at`. Written only while a fetch backs off;
+  otherwise v1 or v2 as before. Amethyst's `DeviceGroupWorkBlobStore` keeps it in its whole record.
