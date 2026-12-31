@@ -32,6 +32,13 @@ import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
 import com.vitorpamplona.marmot.client.ingest
+import com.vitorpamplona.marmot.features.accountSync.HistoryBundles
+import com.vitorpamplona.marmot.features.accountSync.HistoryEvent
+import com.vitorpamplona.marmot.features.accountSync.ReInitLink
+import com.vitorpamplona.marmot.features.deviceGroup.InMemoryDeviceGroupTrustStore
+import com.vitorpamplona.marmot.features.deviceGroup.InMemoryPrivateKeyPackageStore
+import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
+import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemType
@@ -75,6 +82,7 @@ class GroupReInitFlowTest {
     private inner class Member(
         suites: List<Int> = listOf(1, pq.id),
         components: List<Int> = withReInit,
+        deviceGroups: Boolean = false,
     ) {
         val signer = NostrSignerInternal(KeyPair())
         val published = mutableListOf<Event>()
@@ -91,6 +99,7 @@ class GroupReInitFlowTest {
                         true
                     },
                 supportedComponents = components,
+                deviceGroupConfig = if (deviceGroups) MarmotDeviceGroupConfig(InMemoryDeviceGroupTrustStore(), InMemoryPrivateKeyPackageStore(), listOf("wss://relay.invalid")) else null,
             ).also {
                 it.supportedCiphersuites = suites
                 // MDK's `MaintenanceTiming::immediate()`: no random delays, answers at once.
@@ -237,6 +246,61 @@ class GroupReInitFlowTest {
                     .buildTextMessage(successor, "and back")
                     .outbound.signedEvent
             assertIs<MarmotIngestResult.Message>(alice.manager.ingest(reply))
+        }
+
+    @Test
+    fun aBackupOfThePredecessorRestoresIntoTheSuccessorThroughItsReInitLink() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member(deviceGroups = true)
+            classicalGroup(alice, bob)
+            val before = alice.manager.buildTextMessage(g, "before the upgrade")
+            val oldChat =
+                alice.manager.groupManager
+                    .getGroup(g)!!
+                    .groupId
+                    .toHexKey()
+            var mark = bus.size
+            alice.manager.reInit.advance()
+            bob.sync(mark)
+            mark = bus.size - 1
+            alice.sync(mark)
+            mark = bus.size
+            alice.manager.reInit.advance()
+            bob.sync(mark)
+            alice.settle()
+            bob.settle()
+            alice.manager.reInit.advance()
+            val successor = assertNotNull(alice.manager.reInit.successorOf(g))
+            assertIs<MarmotIngestResult.JoinedGroup>(
+                bob.manager.ingest(
+                    alice.manager.reInit
+                        .pendingWelcomes()
+                        .single()
+                        .giftWrapEvent,
+                ),
+            )
+            val groups = bob.manager.deviceGroups!!
+            val newChat =
+                bob.manager.groupManager
+                    .getGroup(successor)!!
+                    .groupId
+                    .toHexKey()
+
+            // Bob's lineage link is the ReInit the successor's origin names.
+            val link = groups.backupReInitLinks().single()
+            assertEquals(oldChat, link.predecessor)
+            assertEquals(newChat, link.successor)
+            assertEquals(pq.id, link.ciphersuite)
+
+            // A bundle of the predecessor (a device that no longer holds it) lands in the successor.
+            val item = HistoryEvent(before.innerEvent, assertNotNull(before.outbound.epoch))
+            val bundle = HistoryBundles.Parsed(oldChat, item.position, item.position, listOf(item))
+            val forged = ReInitLink(link.predecessor, link.successor, link.oldEpoch + 1, link.ciphersuite)
+            assertEquals(MarmotDeviceGroupManager.BackupImport.NOT_A_MEMBER, groups.importBackupBundle(newChat, bundle, listOf(forged)), "an epoch the origin does not name is refused")
+            assertFalse(bob.manager.loadStoredMessages(successor).any { "before the upgrade" in it })
+            assertEquals(MarmotDeviceGroupManager.BackupImport.IMPORTED, groups.importBackupBundle(newChat, bundle, listOf(link)))
+            assertTrue(bob.manager.loadStoredMessages(successor).any { "before the upgrade" in it })
         }
 
     @Test

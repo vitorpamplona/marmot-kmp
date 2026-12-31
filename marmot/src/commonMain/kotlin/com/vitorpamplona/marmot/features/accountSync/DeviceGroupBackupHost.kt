@@ -42,4 +42,12 @@ class DeviceGroupBackupHost(
         chat: HexKey,
         bundle: HistoryBundles.Parsed,
     ): Boolean = groups.importBackupBundle(chat, bundle) == MarmotDeviceGroupManager.BackupImport.IMPORTED
+
+    override suspend fun reInitLinks(): List<ReInitLink> = groups.backupReInitLinks()
+
+    override suspend fun importBundle(
+        chat: HexKey,
+        bundle: HistoryBundles.Parsed,
+        lineage: List<ReInitLink>,
+    ): Boolean = groups.importBackupBundle(chat, bundle, lineage) == MarmotDeviceGroupManager.BackupImport.IMPORTED
 }

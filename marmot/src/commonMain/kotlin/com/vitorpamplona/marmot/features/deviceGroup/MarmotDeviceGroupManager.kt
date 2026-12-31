@@ -41,6 +41,7 @@ import com.vitorpamplona.marmot.appComponents.DeviceTagV1
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaV2
 import com.vitorpamplona.marmot.appComponents.GroupLifecycleV1
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
+import com.vitorpamplona.marmot.appComponents.GroupReInitV1
 import com.vitorpamplona.marmot.appComponents.MarmotGroupState
 import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
 import com.vitorpamplona.marmot.appComponents.RejectedSlotV1
@@ -60,6 +61,7 @@ import com.vitorpamplona.marmot.features.accountSync.HistoryEvent
 import com.vitorpamplona.marmot.features.accountSync.HistoryKeys
 import com.vitorpamplona.marmot.features.accountSync.InMemoryAccountSyncStore
 import com.vitorpamplona.marmot.features.accountSync.InvitationGeneration
+import com.vitorpamplona.marmot.features.accountSync.ReInitLink
 import com.vitorpamplona.marmot.features.accountSync.SmallStateItem
 import com.vitorpamplona.marmot.features.accountSync.SmallStateMessages
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
@@ -5039,6 +5041,36 @@ class MarmotDeviceGroupManager internal constructor(
             if (!loadWork()) return@withLock BackupImport.FAILED
             if (importBundle(nostrId, bundle)) BackupImport.IMPORTED else BackupImport.FAILED
         }
+
+    /** Every `ReInit` this device ran or followed, as a backup's lineage links (MDK's continuity edges). */
+    suspend fun backupReInitLinks(): List<ReInitLink> =
+        manager?.reInit?.reInitLinks().orEmpty().map {
+            ReInitLink(it.oldGroupId.toHexKey(), it.successorGroupId.toHexKey(), it.oldGroupEpoch, it.ciphersuite)
+        }
+
+    /**
+     * `Restoring history from backups` through `ReInit`s (MDK `accept_restore_head`): imports a bundle
+     * of the chat [lineage] starts from into [chat], where it ends, when the links chain and the last
+     * one is the `ReInit` [chat]'s group was created by: its origin names that predecessor and epoch.
+     */
+    suspend fun importBackupBundle(
+        chat: HexKey,
+        bundle: HistoryBundles.Parsed,
+        lineage: List<ReInitLink>,
+    ): BackupImport {
+        if (lineage.isEmpty()) return importBackupBundle(chat, bundle)
+        val chained = lineage.last().successor == chat && lineage.zipWithNext().all { (a, b) -> a.successor == b.predecessor } && ReInitLink.formChains(lineage)
+        if (!chained) return BackupImport.NOT_A_MEMBER
+        return lock.withLock {
+            val nostrId = backupChatNostrId(chat) ?: return@withLock BackupImport.NOT_A_MEMBER
+            val group = groupManager.getGroup(nostrId) ?: return@withLock BackupImport.NOT_A_MEMBER
+            val origin = GroupReInitV1.originIn(group.view().extensions) ?: return@withLock BackupImport.NOT_A_MEMBER
+            val last = lineage.last()
+            if (origin.oldGroupId.toHexKey() != last.predecessor || origin.oldGroupEpoch != last.oldEpoch) return@withLock BackupImport.NOT_A_MEMBER
+            if (!loadWork()) return@withLock BackupImport.FAILED
+            if (importBundle(nostrId, bundle)) BackupImport.IMPORTED else BackupImport.FAILED
+        }
+    }
 
     /**
      * Every app event of the chat this device holds with its epoch, unexpired, in chat order, with the
