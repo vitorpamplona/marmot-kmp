@@ -494,6 +494,48 @@ settings, the schedule, frozen bytes). Amethyst wires it in `MarmotDevices` (see
 Not done: the per-relay own-slot read (above); a Welcome naming another KeyPackage of the account is only a
 nudge where the app calls `nudge` (Amethyst does not see those Welcomes yet).
 
+## Backups pass: recovery key, archives and the pointer (2026-12-30, branch `agent/mdgap-backups`)
+
+`features/account-sync.md` "Backups", `transports/nostr.md` "Backup pointer" and the account entry of
+`app-components/device-roster-v1.md`, in `features/accountSync/`:
+
+| Piece | Now |
+|---|---|
+| Recovery keys | **done** (`RecoveryKeys.kt`): v2 (24 BIP-39 words, HKDF-SHA384, X-Wing through mls-kmp suite `0x0020`'s `deriveHpkeKeyPair`, the 1223-byte tagged public key) and v1 (12 words, HKDF-SHA256, DHKEM X25519, raw key; read and restored, never made). Sealing is `EncryptWithLabel("Marmot Backup", BackupKeyContextV1)`. Words, entropy and private halves are never stored or logged; `RecoveryKeyPair.wipe`. |
+| Archives | **done** (`BackupArchives.kt`): archive, blob, small-state, index and pointer keys; the head, index and pointer JSON with the canonical writer and the strict reader (duplicate members, sizes, the 16-entry and 57,344-byte caps); bundles sealed with the per-blob key and checked against their locator, chat and range on open; retention (newest two, unread heads, the last holder of an older unexpired stretch). |
+| Writer and restore | **done** (`MarmotBackups.kt`, `BackupLedger.kt`): the writer steps in order (pointer fetch, uploads, pointer, condemned blobs, still-the-writer check, publish newer than the fetched one), deletes one hour after condemning with backoff for up to seven days and never of a blob a listed backup still names, takeover when the writer is gone or leaving or after seven quiet days (pointer fetched at most daily), a kept key on a device that trusts no device group. Restore opens every listed backup the words open, imports bundles only into chats this device is a member of (`BackupHost.importBundle` checks again under the manager's lock), reports partial restores. |
+| Nostr pointer | **done** (`NostrBackupPointerTransport.kt`): kind 30078 with exactly one `d` tag on the account's write relays (the reader ignores other tags a signer adds; Amethyst signs it without its client tag); complete only when a relay sent EOSE; the standing event is the newest, then the lowest id. |
+| Device group | **done**: `MarmotDeviceGroupManager.accountEntry`, `stageAccountEntry` (compare-and-set through `SetAccount`), `backupChats`, `importBackupBundle`; `DeviceGroupBackupHost` adapts it. |
+| Vectors | the spec's v1/v2 key, archive key, index, address and pointer-key vectors (`BackupVectorsTest`); frozen ledger bytes (`BackupArchiveTest`). End to end with real MLS: `DeviceGroupHistoryTest.aDeviceThatMissedTheHistoryRestoresItFromTheAccountsBackup`. |
+
+**Persisted format added:** `BackupLedger` version 1 (`features/accountSync/BackupLedger.kt`):
+`uint8 version = 1; optional<opaque<V>> kept_recovery_key; optional<PendingV1> pending; CondemnedV1 condemned<V>;
+optional<WriterSeenV1> writer_seen; uint64 last_pointer_fetch`, with `PendingV1 = opaque recovery_key<V>; opaque id[16];
+uint64 written_at; optional<LocatorV1> head; LocatorV1 blobs<V>`, `CondemnedV1 = opaque recovery_key_sha256[32];
+LocatorV1 blob; uint64 condemned_at; uint64 next_try; uint32 attempts`, `WriterSeenV1 = opaque writer[32]; opaque
+recovery_key_sha256[32]; uint64 first_seen`, `LocatorV1 = opaque sha256[32]; uint64 size; opaque server<V>`. No
+secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in `DeviceGroupBlobs`, encrypted).
+
+**Not done:**
+
+- MDK's index v2 with ReInit lineage (mdk#3976) is not in the spec; such an index is refused, not read.
+- Small state is written into the backup but not applied on restore (the spec leaves its merge to the
+  account-sync small-state rules, which restore does not run yet).
+- Each blob is recorded in the ledger once its upload lands (and a pending backup is abandoned, its blobs condemned,
+  when its head never uploaded or no relay took it within 24 hours), so only a process death between an upload
+  landing and that ledger write leaves an orphan blob on the server that nothing deletes.
+- No archive produced by MDK has been opened here: only the spec's key and codec vectors are imported. A
+  cross-implementation archive vector from `mdk-vector-gen` is the next interop step.
+- The UI hint that a backup may hold history this device has not seen (before a restore) is not shown.
+- What the archive carries is the spec's: chat bundles and the `read`, `pin`, `mute` and `archive` items. Invitation
+  decisions (`MarmotInvitationState`) are excluded by the spec, and `DeviceGroupTrust`, `DeviceGroupEpochClaims` and
+  `DeviceGroupMembership` are this device's own records, not account state a backup restores; so are
+  `DeviceGroupLifecycle`, the `MarmotReInitStore` state, `SignInBook`, `ReceivedInventory` and `DeviceNotices`. Archives hold no secrets beyond the bundles, so no erased
+  `resumption_psk_secret` enters one (`account-sync.md` "Continuity across ReInit").
+- ReInit: a backup holds only active chats, and restore imports only into chats this device is a member of, so the
+  history of a `Reinitialized` predecessor (`old_group_id`) is neither written nor restored. The spec allows (MAY)
+  restoring it beside `new_group_id` through the retained `ReInitInfo`; not done.
+
 ## Delivery pass: durable sends, link follow-up, KeyPackage publishing (2026-12-30)
 
 Against MDK 0.24.0 and White Noise, on top of the timing pass. Tests: `DeviceGroupDeliveryTest`.

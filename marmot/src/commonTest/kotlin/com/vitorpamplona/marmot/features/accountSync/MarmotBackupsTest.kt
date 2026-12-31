@@ -1,0 +1,274 @@
+/*
+ * Copyright (c) 2025 Vitor Pamplona
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.vitorpamplona.marmot.features.accountSync
+
+import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.appComponents.AccountEntryV1
+import com.vitorpamplona.marmot.appComponents.DeviceEntryV1
+import com.vitorpamplona.marmot.appComponents.DeviceRosterV1
+import com.vitorpamplona.marmot.appComponents.DeviceStatusV1
+import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import com.vitorpamplona.quartz.nip01Core.signers.eventTemplate
+import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** `account-sync.md` "Writing backups" and "Restoring history from backups", end to end over in-memory Blossom and relays. */
+class MarmotBackupsTest {
+    private class FakeBlossom : BackupBlobs {
+        val blobs = LinkedHashMap<String, ByteArray>()
+        var failUploads = false
+        val deleted = ArrayList<String>()
+
+        override suspend fun upload(bytes: ByteArray): String? {
+            if (failUploads) return null
+            blobs["https://blossom.example/" + sha256(bytes).toHexKey()] = bytes
+            return "https://blossom.example"
+        }
+
+        override suspend fun fetch(
+            url: String,
+            maxBytes: Long,
+        ): ByteArray? = blobs[url]?.takeIf { it.size <= maxBytes }
+
+        override suspend fun delete(
+            server: String,
+            sha256: HexKey,
+        ): Boolean {
+            deleted.add(sha256)
+            blobs.remove("$server/$sha256")
+            return true
+        }
+    }
+
+    private class FakeRelays : BackupPointerTransport {
+        val events = HashMap<String, Pair<String, Long>>()
+        var incomplete = false
+        var reject = false
+
+        override suspend fun fetch(address: HexKey): PointerFetch = if (incomplete) PointerFetch.Incomplete else events[address].let { PointerFetch.Complete(it?.first, it?.second) }
+
+        override suspend fun publish(
+            address: HexKey,
+            content: String,
+            createdAt: Long,
+        ): Boolean {
+            if (reject) return false
+            val held = events[address]
+            assertTrue(held == null || createdAt > held.second, "a new pointer is dated after the one it replaces")
+            events[address] = content to createdAt
+            return true
+        }
+    }
+
+    private class FakeHost(
+        val slot: HexKey,
+        var roster: DeviceRosterV1?,
+        val chats: Map<HexKey, List<HistoryEvent>>,
+        val member: Set<HexKey> = chats.keys,
+    ) : BackupHost {
+        val imported = HashMap<HexKey, MutableSet<HexKey>>()
+
+        override suspend fun ownSlot() = slot
+
+        override suspend fun roster() = roster
+
+        override suspend fun backupChats(now: Long) = chats.toList()
+
+        override suspend fun smallStateItems() = listOf<SmallStateItem>(SmallStateItem.Versioned(chats.keys.first(), "pin", "true", 1, "aa".repeat(16)))
+
+        override suspend fun belongsTo(chat: HexKey) = chat in member
+
+        override suspend fun importBundle(
+            chat: HexKey,
+            bundle: HistoryBundles.Parsed,
+        ): Boolean {
+            if (chat !in member) return false
+            imported.getOrPut(chat) { HashSet() }.addAll(bundle.events.map { it.event.id })
+            return true
+        }
+    }
+
+    private val chatA = "a0".repeat(16)
+    private val chatB = "b0".repeat(16)
+    private val slotA = "01".repeat(32)
+    private val slotB = "02".repeat(32)
+
+    private fun history(n: Int): List<HistoryEvent> {
+        val signer = NostrSignerInternal(KeyPair())
+        return (0 until n).map { i -> HistoryEvent(RumorAssembler.assembleRumor<Event>(signer.pubKey, eventTemplate<Event>(kind = 9, description = "hello $i", createdAt = 1_000L + i) {}), epoch = 2) }
+    }
+
+    private fun roster(entry: AccountEntryV1) = DeviceRosterV1("33".repeat(32), listOf(DeviceEntryV1(slotA, linkedAt = 1), DeviceEntryV1(slotB, linkedAt = 2)), account = entry)
+
+    @Test
+    fun aBackupRestoresWithItsWordsIntoTheChatsTheDeviceBelongsTo() =
+        runTest {
+            val words = RecoveryKeys.generateWords()
+            val key = assertNotNull(RecoveryKeys.derive(words)).publicKey
+            val blossom = FakeBlossom()
+            val relays = FakeRelays()
+            val a = history(5)
+            val b = history(3)
+            val writerHost = FakeHost(slotA, roster(AccountEntryV1()), mapOf(chatA to a, chatB to b))
+            val writer = MarmotBackups(writerHost, blossom, relays)
+            assertIs<BackupWriteOutcome.Off>(writer.writeIfDue(10_000))
+
+            // Turning backups on: the entry names this device as writer.
+            val enabled = writer.entryEnabling(AccountEntryV1(), key)
+            assertEquals(AccountEntryV1(slotA, key.encoded.toHexKey()), enabled)
+            writerHost.roster = roster(enabled)
+
+            val written = assertIs<BackupWriteOutcome.Written>(writer.writeIfDue(10_000))
+            assertEquals(2, written.chats)
+            // Two bundle blobs, the small state and the head.
+            assertEquals(4, blossom.blobs.size)
+            assertIs<BackupWriteOutcome.NotDue>(writer.writeIfDue(10_100))
+            assertEquals(10_000, writer.state().lastBackupAt)
+
+            // A sibling of the account that is in chat A only.
+            val restorer = FakeHost(slotB, roster(enabled), mapOf(chatA to emptyList(), chatB to emptyList()), member = setOf(chatA))
+            val restore = MarmotBackups(restorer, blossom, relays)
+            val outcome = assertIs<BackupRestoreOutcome.Restored>(restore.restore(words, 10_200))
+            assertEquals(1, outcome.backups)
+            assertEquals(1, outcome.chatsRestored)
+            assertEquals(1, outcome.chatsSkipped)
+            assertTrue(outcome.complete)
+            assertEquals<Set<HexKey>?>(a.map { it.event.id }.toSet(), restorer.imported[chatA])
+            assertNull(restorer.imported[chatB])
+
+            assertIs<BackupRestoreOutcome.NoBackup>(restore.restore(RecoveryKeys.generateWords(), 10_200))
+            assertIs<BackupRestoreOutcome.InvalidWords>(restore.restore(listOf("abandon"), 10_200))
+            relays.incomplete = true
+            assertIs<BackupRestoreOutcome.PointerUnavailable>(restore.restore(words, 10_200))
+            assertIs<BackupWriteOutcome.PointerUnavailable>(writer.writeIfDue(200_000))
+        }
+
+    @Test
+    fun onlyTheWriterWritesAndRetentionDeletesWhatItDrops() =
+        runTest {
+            val words = RecoveryKeys.generateWords()
+            val key = assertNotNull(RecoveryKeys.derive(words)).publicKey
+            val blossom = FakeBlossom()
+            val relays = FakeRelays()
+            val entry = AccountEntryV1(slotA, key.encoded.toHexKey())
+            val other = MarmotBackups(FakeHost(slotB, roster(entry), mapOf(chatA to history(2))), blossom, relays)
+            assertIs<BackupWriteOutcome.NotWriter>(other.writeIfDue(1))
+
+            val writer = MarmotBackups(FakeHost(slotA, roster(entry), mapOf(chatA to history(2))), blossom, relays)
+            val day = BackupArchives.BACKUP_INTERVAL_SECS
+            for (i in 0 until 4) assertIs<BackupWriteOutcome.Written>(writer.writeIfDue(10_000 + i * day))
+            val pointer =
+                assertNotNull(
+                    BackupPointer.open(
+                        relays.events.values
+                            .single()
+                            .first,
+                        key,
+                    ),
+                )
+            // Every backup holds the same stretch: the newest two are kept, the rest dropped.
+            assertEquals(2, pointer.backups.size)
+            // The dropped ones' blobs go an hour after they were condemned, on a pass that fetched in full.
+            assertTrue(blossom.deleted.isNotEmpty())
+            val listedHeads = pointer.backups.map { it.head.sha256 }.toSet()
+            assertTrue(blossom.deleted.none { it in listedHeads })
+        }
+
+    @Test
+    fun aBackupNoRelayAcceptedIsPublishedAgainWithoutUploading() =
+        runTest {
+            val key = assertNotNull(RecoveryKeys.derive(RecoveryKeys.generateWords())).publicKey
+            val blossom = FakeBlossom()
+            val relays = FakeRelays()
+            val ledger = InMemoryBackupLedgerStore()
+            val host = FakeHost(slotA, roster(AccountEntryV1(slotA, key.encoded.toHexKey())), mapOf(chatA to history(2)))
+            relays.reject = true
+            val first = assertIs<BackupWriteOutcome.Unpublished>(MarmotBackups(host, blossom, relays, ledger).writeIfDue(100))
+            val uploaded = blossom.blobs.size
+            relays.reject = false
+            // A restart: a new instance over the same ledger.
+            val again = assertIs<BackupWriteOutcome.Written>(MarmotBackups(host, blossom, relays, ledger).writeIfDue(200))
+            assertEquals(first.id, again.id)
+            assertEquals(uploaded, blossom.blobs.size)
+            assertNull(ledger.load()?.pending)
+        }
+
+    @Test
+    fun aFailedUploadAbandonsTheBackupAndCondemnsWhatItUploaded() =
+        runTest {
+            val key = assertNotNull(RecoveryKeys.derive(RecoveryKeys.generateWords())).publicKey
+            val blossom = FakeBlossom()
+            blossom.failUploads = true
+            val ledger = InMemoryBackupLedgerStore()
+            val host = FakeHost(slotA, roster(AccountEntryV1(slotA, key.encoded.toHexKey())), mapOf(chatA to history(2)))
+            assertIs<BackupWriteOutcome.UploadFailed>(MarmotBackups(host, blossom, FakeRelays(), ledger).writeIfDue(100))
+            assertNull(ledger.load()?.pending)
+        }
+
+    @Test
+    fun aDeviceTakesOverAtOnceWhenTheWriterIsGoneOrLeaving() =
+        runTest {
+            val key = assertNotNull(RecoveryKeys.derive(RecoveryKeys.generateWords())).publicKey
+            val gone = AccountEntryV1("09".repeat(32), key.encoded.toHexKey())
+            val host = FakeHost(slotB, roster(gone), mapOf(chatA to history(1)))
+            val backups = MarmotBackups(host, FakeBlossom(), FakeRelays())
+            assertEquals(gone to AccountEntryV1(slotB, gone.recoveryPublicKey), backups.takeoverEntry(1))
+
+            val leaving = AccountEntryV1(slotA, key.encoded.toHexKey())
+            host.roster = DeviceRosterV1("33".repeat(32), listOf(DeviceEntryV1(slotA, linkedAt = 1, status = DeviceStatusV1.LEAVING), DeviceEntryV1(slotB, linkedAt = 2)), account = leaving)
+            assertNotNull(backups.takeoverEntry(1))
+
+            // A present writer: only after 7 quiet days since this device first saw it.
+            host.roster = roster(leaving)
+            assertNull(backups.takeoverEntry(1_000))
+            assertNull(backups.takeoverEntry(1_000 + BackupArchives.TAKEOVER_AFTER_SECS - 1))
+            // The pointer is fetched at most daily, so the next look is a day after the last.
+            assertNull(backups.takeoverEntry(1_000 + BackupArchives.TAKEOVER_AFTER_SECS))
+            assertEquals(AccountEntryV1(slotB, leaving.recoveryPublicKey), backups.takeoverEntry(1_000 + BackupArchives.TAKEOVER_AFTER_SECS + BackupArchives.BACKUP_INTERVAL_SECS)?.second)
+        }
+
+    @Test
+    fun aDeviceWithNoDeviceGroupKeepsTheKeyAndWritesUnderIt() =
+        runTest {
+            val words = RecoveryKeys.generateWords()
+            val key = assertNotNull(RecoveryKeys.derive(words)).publicKey
+            val blossom = FakeBlossom()
+            val relays = FakeRelays()
+            val host = FakeHost(slotA, null, mapOf(chatA to history(3)))
+            val backups = MarmotBackups(host, blossom, relays)
+            assertTrue(!backups.state().enabled)
+            backups.keepRecoveryKey(key)
+            assertTrue(backups.state().isWriter && backups.state().keptLocally)
+            assertIs<BackupWriteOutcome.Written>(backups.writeIfDue(5))
+            val restored = assertIs<BackupRestoreOutcome.Restored>(MarmotBackups(FakeHost(slotB, null, mapOf(chatA to emptyList())), blossom, relays).restore(words, 6))
+            assertEquals(1, restored.chatsRestored)
+        }
+}

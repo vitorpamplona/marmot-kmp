@@ -28,6 +28,7 @@ import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.WelcomeDelivery
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
+import com.vitorpamplona.marmot.appComponents.AccountEntryV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
@@ -4953,6 +4954,70 @@ class MarmotDeviceGroupManager internal constructor(
             }
         return PreparedHistoryExport(owed, null, historyKey, chat, suite, preparedBundles)
     }
+
+    // ---- backups (`account-sync.md` "Backups") ---------------------------------------------------
+
+    /** The account entry of the trusted roster: its recovery key and backup writer. Null when no device group is trusted. */
+    suspend fun accountEntry(): AccountEntryV1? = roster()?.account
+
+    /**
+     * A roster update whose only operation sets the account entry to [next], by compare-and-set: null
+     * unless the trusted roster's account entry is [expected] now (`The account's recovery key`), or
+     * when it already is [next]. Publish, then [applyStaged].
+     */
+    suspend fun stageAccountEntry(
+        expected: AccountEntryV1,
+        next: AccountEntryV1,
+    ): Staged? =
+        lock.withLock {
+            val current = roster()?.account ?: return@withLock null
+            if (current != expected || current == next) return@withLock null
+            stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetAccount(next)))
+        }
+
+    /**
+     * What a backup holds (`Writing backups`, "A backup's content"): every chat this device belongs to
+     * other than a device group, by MLS group id (hex, 1 to 256 bytes), with its history as a history
+     * bundle gives it.
+     */
+    suspend fun backupChats(now: Long): List<Pair<HexKey, List<HistoryEvent>>> =
+        groupManager.activeGroupIds().sorted().mapNotNull { nostrId ->
+            if (isOwnDeviceGroup(nostrId) || !groupManager.isMember(nostrId)) return@mapNotNull null
+            val chat = groupManager.getGroup(nostrId)?.groupId?.toHexKey() ?: return@mapNotNull null
+            if (!HistoryBundles.isChat(chat)) return@mapNotNull null
+            val events = historyOf(nostrId, now)
+            if (events.isEmpty()) null else chat to events
+        }
+
+    /** The Nostr group id of the chat with MLS group id [chat] when this device belongs to it through its own leaf, not a device group. */
+    fun backupChatNostrId(chat: HexKey): HexKey? =
+        groupManager.activeGroupIds().firstOrNull { nostrId ->
+            groupManager.getGroup(nostrId)?.groupId?.toHexKey() == chat && groupManager.isMember(nostrId) && !isOwnDeviceGroup(nostrId)
+        }
+
+    /** This device's slot, once [start] ran. */
+    suspend fun backupSlot(): HexKey = trust().ownSlot
+
+    /** The trusted roster when a device group is trusted and readable, for backups; null otherwise. */
+    suspend fun trustedRoster(): DeviceRosterV1? = if (trust().unlinked) null else roster()
+
+    /** What [importBackupBundle] did. */
+    enum class BackupImport { IMPORTED, NOT_A_MEMBER, FAILED }
+
+    /**
+     * `Restoring history from backups`: imports [bundle] into the chat [chat] names, checking again,
+     * under this manager's lock, that this device still belongs to it; insert-only, as a history
+     * delivery's import, and never moves a read position.
+     */
+    suspend fun importBackupBundle(
+        chat: HexKey,
+        bundle: HistoryBundles.Parsed,
+    ): BackupImport =
+        lock.withLock {
+            val nostrId = backupChatNostrId(chat) ?: return@withLock BackupImport.NOT_A_MEMBER
+            if (!loadWork()) return@withLock BackupImport.FAILED
+            if (importBundle(nostrId, bundle)) BackupImport.IMPORTED else BackupImport.FAILED
+        }
 
     /**
      * Every app event of the chat this device holds with its epoch, unexpired, in chat order, with the

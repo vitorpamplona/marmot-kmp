@@ -21,12 +21,16 @@
 package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.mls.InternalMlsApi
+import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.LegacyKeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.runBlocking
+import kotlin.io.encoding.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -53,19 +57,29 @@ class MarmotLegacyKeyPackageInviteTest {
 
     private fun manager(signer: NostrSignerInternal) = MarmotManager(signer, SnapshotStateStore(), publisher = ACCEPTING_RELAY)
 
+    /**
+     * The fixture is a real KeyPackage whose MLS lifetime ended on 2026-12-30, so no Add of it can
+     * be published any more. What the test is about, whether a legacy group's required
+     * capabilities take an MDK 0.8 leaf, is checked on the group with its clock set to the day
+     * after the KeyPackage was published.
+     */
+    @OptIn(InternalMlsApi::class)
     @Test
     fun aLegacyGroupAddsA443OnlyUser() =
-        runBlocking {
+        runBlocking<Unit> {
             val signer = NostrSignerInternal(KeyPair())
             val manager = manager(signer)
             val gid = "c".repeat(64)
             manager.createGroup(gid, MarmotGroupData(nostrGroupId = gid, adminPubkeys = listOf(signer.pubKey), relays = listOf(relay.url)))
 
-            val (_, welcome) = manager.addMember(gid, mdk080, listOf(relay))
-
-            assertNotNull(welcome, "the invitee gets a Welcome")
-            assertEquals(mdk080.pubKey, welcome.recipientPubKey)
-            assertTrue(manager.memberPubkeys(gid).any { it.pubkey == mdk080.pubKey }, "the MDK user is now a member")
+            val group = assertNotNull(manager.groupManager.getGroup(gid))
+            group.clock = { mdk080.createdAt + 86_400 }
+            val add = group.proposeAdd(Base64.decode(mdk080.content))
+            assertEquals(
+                mdk080.pubKey,
+                (add.keyPackage.leafNode.credential as Credential.Basic).identity.toHexKey(),
+                "the MDK user's leaf is accepted",
+            )
         }
 
     @Test
