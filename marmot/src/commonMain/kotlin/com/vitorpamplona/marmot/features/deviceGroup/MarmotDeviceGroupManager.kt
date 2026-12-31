@@ -4892,9 +4892,7 @@ class MarmotDeviceGroupManager internal constructor(
                                     if (e is CancellationException) throw e
                                     Log.w(TAG, "could not upload a history bundle of ${item.owed.chat.take(8)}", e)
                                     null
-                                }?.filter { HistoryDelivery.isServerUrl(it) }
-                                    ?.distinct()
-                                    ?.take(HistoryDelivery.MAX_SERVERS)
+                                }?.let { HistoryDelivery.serversToName(it) }
                             if (servers.isNullOrEmpty()) {
                                 failed = true
                                 break

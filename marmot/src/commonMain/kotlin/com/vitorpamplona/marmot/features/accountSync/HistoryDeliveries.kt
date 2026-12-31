@@ -24,6 +24,7 @@ import com.vitorpamplona.crypto.chacha.ChaCha20Poly1305
 import com.vitorpamplona.crypto.curve25519.X25519KeyPair
 import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaV2
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
@@ -556,20 +557,27 @@ class HistoryDelivery(
                 """^\{"v":1,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","chat":"((?:[0-9a-f]{2}){1,256})","sealed":"($B64)",(?:"bundle":"($B64)"|"blossom":\[("[^"\\]+"(?:,"[^"\\]+"){0,3})\])\}$""",
             )
 
-        /** A normalized `http(s)` base URL with a host and no userinfo, query or fragment. */
-        fun isServerUrl(url: String): Boolean {
-            val bytes = url.encodeToByteArray().size
-            if (bytes !in 1..2048) return false
-            val rest =
-                when {
-                    url.startsWith("https://") -> url.removePrefix("https://")
-                    url.startsWith("http://") -> url.removePrefix("http://")
-                    else -> return false
-                }
-            val host = rest.substringBefore('/')
-            if (host.isEmpty() || '@' in host || '?' in url || '#' in url) return false
-            return host == host.lowercase() && url.none { it.isWhitespace() || it == '\\' }
-        }
+        /**
+         * [url] as a delivery names it: the WHATWG serialization of an `http(s)` Blossom base URL with
+         * a host and no userinfo, query or fragment (MDK `validate_and_normalize_blob_endpoint_url_v2`,
+         * the same as a `blossom-v1` endpoint's, [EncryptedMediaPolicyV2.normalizeBaseUrl]), so
+         * `https://blossom.example` becomes `https://blossom.example/`. Null when it has none.
+         */
+        fun normalizeServer(url: String): String? =
+            try {
+                EncryptedMediaPolicyV2.normalizeBaseUrl(url.trim())
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+
+        /**
+         * Whether a delivery may name [url]: it is already in its [normalizeServer] form (MDK
+         * `blossom_server_is_valid`, which refuses a delivery naming `https://blossom.example`).
+         */
+        fun isServerUrl(url: String): Boolean = normalizeServer(url) == url
+
+        /** The servers an upload went to, as a delivery names them: normalized, once each, at most [MAX_SERVERS]. */
+        fun serversToName(servers: List<String>): List<String> = servers.mapNotNull(::normalizeServer).distinct().take(MAX_SERVERS)
 
         private fun canonicalBase64(s: String): ByteArray? = runCatching { Base64.decode(s) }.getOrNull()?.takeIf { Base64.encode(it) == s }
 
@@ -582,7 +590,8 @@ class HistoryDelivery(
                 if (bundle.isNotEmpty()) {
                     HistoryDelivery(from, to, chat, sealedBytes, canonicalBase64(bundle) ?: return null, null)
                 } else {
-                    HistoryDelivery(from, to, chat, sealedBytes, null, blossom.split(",").map { it.removeSurrounding("\"") })
+                    // Read in either form: an older sender named a server as typed (`https://blossom.example`).
+                    HistoryDelivery(from, to, chat, sealedBytes, null, blossom.split(",").map { normalizeServer(it.removeSurrounding("\"")) ?: return null })
                 }
             }.getOrNull()
         }
