@@ -549,26 +549,11 @@ object BackupArchives {
 
     /**
      * [raw] as a backup names a Blossom server: in the WHATWG URL serialization MDK checks a locator
-     * against (`blossom_server_is_valid`), so a bare host ends in `/` (`https://cdn.example/`), the
-     * scheme and host are lower case and a default port is dropped; a path stays as it is. Null for
-     * no `http(s)` URL a backup may name (credentials, a query or a fragment).
+     * against (`blossom_server_is_valid`), so a bare host ends in `/` (`https://cdn.example/`). The
+     * same normalizer as a history delivery's ([HistoryDelivery.normalizeServer]); null for a URL
+     * neither may name.
      */
-    fun normalizeServer(raw: String): String? {
-        val s = raw.trim()
-        val schemeEnd = s.indexOf("://")
-        if (schemeEnd <= 0) return null
-        val scheme = s.substring(0, schemeEnd).lowercase()
-        if (scheme != "https" && scheme != "http") return null
-        if ('?' in s || '#' in s) return null
-        val rest = s.substring(schemeEnd + 3)
-        val slash = rest.indexOf('/')
-        val authority = (if (slash < 0) rest else rest.substring(0, slash)).lowercase()
-        val path = if (slash < 0) "/" else rest.substring(slash)
-        if (authority.isEmpty() || '@' in authority) return null
-        val host = authority.removeSuffix(if (scheme == "https") ":443" else ":80")
-        if (host.isEmpty() || host.startsWith(":")) return null
-        return "$scheme://$host$path"
-    }
+    fun normalizeServer(raw: String): String? = HistoryDelivery.normalizeServer(raw)
 
     internal fun base64(s: String): ByteArray? = runCatching { Base64.decode(s) }.getOrNull()?.takeIf { it.isNotEmpty() && Base64.encode(it) == s }
 
