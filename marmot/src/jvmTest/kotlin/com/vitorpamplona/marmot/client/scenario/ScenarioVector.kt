@@ -158,8 +158,10 @@ class ScenarioVector(
 
     class ConvergenceDecision(
         val client: String,
-        val decisiveRule: String,
+        val decisiveRule: String?,
         val selectedTipEpoch: Long?,
+        val witnessQuorumMet: Boolean?,
+        val minAppWitnessScore: Long?,
     )
 
     /** The outcome types this runner has no check for, named so it can refuse. */
@@ -289,17 +291,20 @@ class ScenarioVector(
                         )
                     }
 
-                    // Which rule decided is checked; a witness quorum the
-                    // runner has no witnesses for is not.
+                    // Every field but `selected_branch_id`, which is MDK's own
+                    // hash over its OpenMLS candidate path and names nothing
+                    // this engine computes.
                     "convergence_decision" -> {
-                        if (obj.containsKey("witness_quorum_met")) {
+                        if (obj.containsKey("selected_branch_id")) {
                             unmodelled.add(UnmodelledOutcome("convergence_decision"))
                         } else {
                             decisions.add(
                                 ConvergenceDecision(
                                     client = obj.getValue("client").jsonPrimitive.content,
-                                    decisiveRule = obj.getValue("decisive_rule").jsonPrimitive.content,
+                                    decisiveRule = (obj["decisive_rule"] as? JsonPrimitive)?.content,
                                     selectedTipEpoch = (obj["selected_tip_epoch"] as? JsonPrimitive)?.content?.toLongOrNull(),
+                                    witnessQuorumMet = (obj["witness_quorum_met"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull(),
+                                    minAppWitnessScore = (obj["min_app_witness_score"] as? JsonPrimitive)?.content?.toLongOrNull(),
                                 ),
                             )
                         }
