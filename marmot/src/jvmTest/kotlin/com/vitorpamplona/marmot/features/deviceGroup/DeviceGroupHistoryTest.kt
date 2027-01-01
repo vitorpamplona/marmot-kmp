@@ -968,6 +968,77 @@ class DeviceGroupHistoryTest {
             )
         }
 
+    /** A, B and a third account's chat whose long history B keeps, waiting for its Blossom bundles. */
+    private suspend fun keptBlossomHistory(): Pair<Device, HashMap<String, ByteArray>> {
+        val keys = KeyPair()
+        val a = Device(keys)
+        val b = Device(keys)
+        val c = Device(KeyPair(), deviceGroups = false)
+        val chat = "de".repeat(32)
+        a.manager.createCurrentProfileGroup(chat, relays, null)
+        c.manager.ingest(
+            a.manager
+                .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                .second
+                .single()
+                .giftWrapEvent,
+        )
+        val blobs = HashMap<String, ByteArray>()
+        repeat(260) { i ->
+            a.manager.ingest(
+                c.manager
+                    .buildTextMessage(chat, "msg-$i-" + "z".repeat(900))
+                    .outbound.signedEvent,
+            )
+        }
+        a.groups.historyBlobUploader = { bytes ->
+            blobs[HistoryDelivery.hash(bytes).toHexKey()] = bytes
+            listOf("http://127.0.0.1:1/")
+        }
+        link(a, b)
+        a.ingest(b.groups.topUpSiblings(now))
+        a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
+        val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+        c.manager.ingest(add.result.event!!.signedEvent)
+        val deliveries = a.groups.historyDeliveries(now)
+        b.ingest(add.deviceGroupEvents)
+        b.ingest(deliveries)
+        assertTrue(b.groups.keptHistoryCount() > 0)
+        return b to blobs
+    }
+
+    @Test
+    fun aFetchThatFailsAcrossAResetLeavesNoBackoffBehind() =
+        runBlocking<Unit> {
+            val (b, _) = keptBlossomHistory()
+            val fetchEntered = CompletableDeferred<Unit>()
+            val allowFetchComplete = CompletableDeferred<Unit>()
+            b.groups.historyBlobFetcher = { _, _ ->
+                fetchEntered.complete(Unit)
+                allowFetchComplete.await()
+                null
+            }
+            coroutineScope {
+                val importer = launch { b.groups.importKeptHistory(now, fetch = true) }
+                fetchEntered.await()
+                b.groups.resetLocalCopy()
+                allowFetchComplete.complete(Unit)
+                importer.join()
+            }
+            assertEquals(0, b.groups.blobRetryCount(), "failures of the discarded work were recorded after the reset")
+        }
+
+    @Test
+    fun clearingTheWorkForgetsTheBlobBackoffs() =
+        runBlocking<Unit> {
+            val (b, _) = keptBlossomHistory()
+            b.groups.historyBlobFetcher = { _, _ -> null }
+            b.groups.importKeptHistory(now, fetch = true)
+            assertTrue(b.groups.blobRetryCount() > 0)
+            b.groups.clearWork()
+            assertEquals(0, b.groups.blobRetryCount())
+        }
+
     private class FaultyMessageStore(
         private val inner: SnapshotMessageStore,
     ) : MarmotMessageStore by inner {

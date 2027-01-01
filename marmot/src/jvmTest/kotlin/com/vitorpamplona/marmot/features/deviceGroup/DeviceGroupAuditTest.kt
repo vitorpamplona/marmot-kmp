@@ -23,6 +23,7 @@ package com.vitorpamplona.marmot.features.deviceGroup
 import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
+import com.vitorpamplona.marmot.appComponents.DeviceTagV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
 import com.vitorpamplona.marmot.client.MarmotManager
@@ -35,12 +36,17 @@ import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -76,6 +82,25 @@ class DeviceGroupAuditTest {
         }
     }
 
+    /** Counts loads; the next save can be held at [holdNextSave] until it completes. */
+    private class WatchedMembershipStore : DeviceGroupMembershipStore {
+        private var membership: DeviceGroupMembership? = null
+        var loads = 0
+        var holdNextSave: CompletableDeferred<Unit>? = null
+        val saveHeld = CompletableDeferred<Unit>()
+
+        override suspend fun load(): DeviceGroupMembership? = membership.also { loads++ }
+
+        override suspend fun save(membership: DeviceGroupMembership) {
+            holdNextSave?.let {
+                holdNextSave = null
+                saveHeld.complete(Unit)
+                it.await()
+            }
+            this.membership = membership
+        }
+    }
+
     private class Stores(
         val keys: KeyPair,
     ) {
@@ -84,7 +109,7 @@ class DeviceGroupAuditTest {
         val bundles = SnapshotBundleStore()
         val trust = InMemoryDeviceGroupTrustStore()
         val privateKeyPackages = InMemoryPrivateKeyPackageStore()
-        val membership = InMemoryDeviceGroupMembershipStore()
+        val membership = WatchedMembershipStore()
         val outbox = InMemoryDeviceGroupOutboxStore()
     }
 
@@ -309,5 +334,131 @@ class DeviceGroupAuditTest {
             a.groups.applyStaged(remove)
             b.groups.processCommit(deviceGroup, remove.framedCommitBytes)
             assertTrue(b.manager.isUnlinkedDevice())
+        }
+
+    // ---- 4. an ingested chat message reads no membership record -----------------------------------
+
+    @Test
+    fun chatTrafficDoesNotReadTheMembershipRecordEachEvent() =
+        runBlocking<Unit> {
+            val (a, _, chats) = chatsOfA(1)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "c4".repeat(32)
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            assertTrue(chats.isNotEmpty())
+            a.manager.ingest(
+                c.manager
+                    .buildTextMessage(chat, "warm up")
+                    .outbound.signedEvent,
+            )
+            val before = a.stores.membership.loads
+            repeat(5) {
+                a.manager.ingest(
+                    c.manager
+                        .buildTextMessage(chat, "hi $it")
+                        .outbound.signedEvent,
+                )
+            }
+            assertEquals(before, a.stores.membership.loads, "each refresh decrypted the membership record again")
+        }
+
+    // ---- 7. membership writes from outside the lock no longer lose another's change ---------------
+
+    @Test
+    fun anApprovalAndADepartureWrittenTogetherBothStay() =
+        runBlocking<Unit> {
+            val (a, b, chats) = chatsOfA(1)
+            val chat = chats.single()
+            val leaf = KeyPackageUtils.decodeKeyPackage(Base64.decode(b.manager.generateKeyPackageEvent(relays = emptyList()).content)).leafNode
+            assertEquals(DeviceTagV1.Claim.Device(b.slot()), DeviceTagV1.read(leaf, a.groups.roster()!!))
+            val d = Device(a.stores.keys)
+            d.groups.start()
+            val linked = pair(a, d)
+            val hold = CompletableDeferred<Unit>()
+            a.stores.membership.holdNextSave = hold
+            coroutineScope {
+                // The departure's write is held in the store while the approval writes its link.
+                val departure = launch { a.groups.onSelfRemoved(chat, listOf(leaf)) }
+                a.stores.membership.saveHeld
+                    .await()
+                val approval = launch { a.groups.approve(linked.link, Base64.decode(linked.keyPackage.content), d.slot(), "D", now) }
+                delay(200)
+                hold.complete(Unit)
+                departure.join()
+                approval.join()
+            }
+            val record = a.stores.membership.load()!!
+            assertEquals(listOf(b.slot()), record.selfRemoved.map { it.slot })
+            assertTrue(record.links.any { it.slot == d.slot() }, "the approval's link was overwritten")
+        }
+
+    // ---- 6. a chat that no longer needs a sibling stops waiting for its stock ---------------------
+
+    @Test
+    fun aChatGoneOrFilledStopsWaitingForTheSiblingsStock() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val chats =
+                listOf("e1", "e2").map { id ->
+                    val chat = id.repeat(32)
+                    a.manager.createCurrentProfileGroup(chat, relays, null)
+                    a.manager.addMemberInvites(chat, listOf(invite(Device(KeyPair(), deviceGroups = false))), emptyList())
+                    chat
+                }
+            // A holds none of B's KeyPackages: both chats wait for stock.
+            a.groups.fillMissingChats(now)
+            val suite = MlsCiphersuite.DEFAULT.id
+            assertEquals(2, a.groups.stockWaitingChats(b.slot(), suite))
+            // One chat goes; B gets into the other without this pass adding it.
+            a.manager.groupManager.removeGroupState(chats[0])
+            a.ingest(b.groups.topUpSiblings(now))
+            a.ingest(a.groups.broadcastDue(now, start = true))
+            val add = assertNotNull(a.groups.addSiblingToChat(chats[1], b.slot(), now))
+            assertTrue(add.missing.isEmpty())
+            a.groups.fillMissingChats(now + 1)
+            assertEquals(0, a.groups.stockWaitingChats(b.slot(), suite), "hourly requests would go on for these")
+        }
+
+    // ---- 11. a slot deletion no relay takes backs off and is not signed again each pass -----------
+
+    @Test
+    fun aRefusedSlotDeletionBacksOffAndReusesItsSignature() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val deviceGroup = assertNotNull(a.groups.deviceGroupNostrId())
+            val remove = a.groups.stageRemoveDevice(b.slot(), now)
+            a.groups.applyStaged(remove)
+            b.groups.processCommit(deviceGroup, remove.framedCommitBytes)
+            val first = a.groups.removedSlotDeletionsDue(now).single()
+            assertTrue(a.groups.removedSlotDeletionsDue(now + 30).isEmpty(), "backing off")
+            assertEquals(
+                first.event.id,
+                a.groups
+                    .removedSlotDeletionsDue(now + 60)
+                    .single()
+                    .event.id,
+                "the same signature",
+            )
+            assertTrue(a.groups.removedSlotDeletionsDue(now + 100).isEmpty(), "the wait doubled")
+            assertEquals(
+                first.event.id,
+                a.groups
+                    .removedSlotDeletionsDue(now + 180)
+                    .single()
+                    .event.id,
+            )
+            // Past its created_at, a deletion is signed again, still ahead of the removed device's clock.
+            val later = a.groups.removedSlotDeletionsDue(now + 420).single()
+            assertTrue(later.event.id != first.event.id)
+            assertEquals(now + 420 + KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS, later.event.createdAt)
+            a.groups.removedSlotDeleted(b.slot(), now + 421)
+            assertTrue(a.groups.removedSlotDeletionsDue(now + 10_000).isEmpty())
         }
 }
