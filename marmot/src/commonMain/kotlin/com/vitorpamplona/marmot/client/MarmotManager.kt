@@ -2591,6 +2591,7 @@ class MarmotManager(
         staleLeafLock.withLock {
             staleLeafDeadlines.remove(nostrGroupId)
             postJoinDeadlines.remove(nostrGroupId)
+            postJoinCatchUp.remove(nostrGroupId)
         }
         peerPqKeyPins?.forgetGroup(nostrGroupId)
         try {
@@ -5106,6 +5107,62 @@ class MarmotManager(
     /** Group → when this client replaces its leaf there that is still the one its Add installed ([ownLeavesUnusedSinceJoin]). Memory only. */
     private val postJoinDeadlines = mutableMapOf<HexKey, Long>()
 
+    /** Where a group's post-join catch-up stands ([onGroupCaughtUp], [noteGroupStateInput]). Memory only. */
+    private class PostJoinCatchUp(
+        val noticedAt: Long,
+        var caughtUpAt: Long? = null,
+        var lastInputAt: Long? = null,
+    )
+
+    /** Group → its [PostJoinCatchUp], guarded by [staleLeafLock]. */
+    private val postJoinCatchUp = mutableMapOf<HexKey, PostJoinCatchUp>()
+
+    /**
+     * Tell the manager that [nostrGroupId]'s history fetch reached EOSE (or gave up) at [now]: what
+     * was published since this device's Welcome is in. A post-join leaf rotation ([refreshStaleLeaves])
+     * waits for it, then for the chat to go quiet, so it commits from the chat's current epoch and not
+     * from the Welcome's (MDK `mark_post_join_eose`). Without the call it stops waiting
+     * [POST_JOIN_EOSE_TIMEOUT_SECS] after it first saw the leaf.
+     */
+    suspend fun onGroupCaughtUp(
+        nostrGroupId: HexKey,
+        now: Long = TimeUtils.now(),
+    ) {
+        staleLeafLock.withLock {
+            val c = postJoinCatchUp.getOrPut(nostrGroupId) { PostJoinCatchUp(noticedAt = now) }
+            if (c.caughtUpAt == null) c.caughtUpAt = now
+        }
+    }
+
+    /**
+     * A valid Commit or proposal of [nostrGroupId] was applied at [now]: a post-join rotation waits
+     * [POST_JOIN_QUIET_SECS] from it, and one whose delay was drawn draws again (MDK
+     * `note_valid_state_bearing_input`).
+     */
+    internal suspend fun noteGroupStateInput(
+        nostrGroupId: HexKey,
+        now: Long = TimeUtils.now(),
+    ) {
+        staleLeafLock.withLock {
+            postJoinCatchUp.getOrPut(nostrGroupId) { PostJoinCatchUp(noticedAt = now) }.lastInputAt = now
+            postJoinDeadlines.remove(nostrGroupId)
+        }
+    }
+
+    /**
+     * When a post-join rotation of [groupId] may draw its delay: the history caught up (or
+     * [POST_JOIN_EOSE_TIMEOUT_SECS] after the leaf was first seen), [POST_JOIN_GRACE_SECS] more, then
+     * [POST_JOIN_QUIET_SECS] without a Commit or proposal. Caller holds [staleLeafLock].
+     */
+    private fun postJoinReadyAtLocked(
+        groupId: HexKey,
+        now: Long,
+    ): Long {
+        val c = postJoinCatchUp.getOrPut(groupId) { PostJoinCatchUp(noticedAt = now) }
+        val graceEnd = (c.caughtUpAt ?: (c.noticedAt + POST_JOIN_EOSE_TIMEOUT_SECS)) + POST_JOIN_GRACE_SECS
+        return maxOf(graceEnd, c.lastInputAt ?: Long.MIN_VALUE) + POST_JOIN_QUIET_SECS
+    }
+
     /** MDK's post-join contention jitter: 30 s, or 3 s a member above 10 members, at most 15 minutes. */
     private fun postJoinRotationWindowSecs(groupId: HexKey): Long {
         val members = groupManager.getGroup(groupId)?.view()?.let { v -> (0 until v.leafCount).count { v.leafNode(it) != null } } ?: 0
@@ -5186,6 +5243,7 @@ class MarmotManager(
                     staleLeafDeadlines.remove(groupId)
                     pqKeyChangeDeadlines.remove(groupId)
                     postJoinDeadlines.remove(groupId)
+                    postJoinCatchUp.remove(groupId)
                     continue
                 }
                 // A leaf carrying a lost or replaced key (a seed taken from the linking device, kind 478)
@@ -5194,6 +5252,8 @@ class MarmotManager(
                 // leaf still the one its Add installed goes after MDK's post-join contention jitter.
                 val deadline =
                     if (groupId in unusedSinceJoin) {
+                        // MDK's PostJoin: catch up, grace, quiet, and only then the contention jitter.
+                        if (groupId !in postJoinDeadlines && now < postJoinReadyAtLocked(groupId, now)) continue
                         postJoinDeadlines.getOrPut(groupId) { now + random.nextLong(0, postJoinRotationWindowSecs(groupId) + 1) }
                     } else if (ownLeafPqKeyChanged(groupId)) {
                         pqKeyChangeDeadlines.getOrPut(groupId) { now + random.nextLong(0, pqKeyChangeRefreshWindowSecs.coerceAtLeast(0) + 1) }
@@ -5426,6 +5486,15 @@ class MarmotManager(
 
         /** MDK `POST_JOIN_CONTENTION_JITTER_MAX_MS`: the window a post-join leaf rotation is delayed into in a small group. */
         const val POST_JOIN_ROTATION_WINDOW_SECS: Long = 30L
+
+        /** MDK `MAINTENANCE_EOSE_TIMEOUT_SECS`: how long a post-join rotation waits for [onGroupCaughtUp] before it stops waiting. */
+        const val POST_JOIN_EOSE_TIMEOUT_SECS: Long = 5L * 60
+
+        /** MDK `MAINTENANCE_POST_EOSE_GRACE_SECS`: after catch-up, the stragglers a post-join rotation still waits for. */
+        const val POST_JOIN_GRACE_SECS: Long = 15L
+
+        /** MDK `MAINTENANCE_QUIET_SECS`: how long a chat goes without a Commit or proposal before a post-join rotation. */
+        const val POST_JOIN_QUIET_SECS: Long = 60L
 
         /** MDK `POST_JOIN_JITTER_SCALE_THRESHOLD`, `POST_JOIN_JITTER_PER_MEMBER_MS`, `POST_JOIN_JITTER_SCALED_MAX_MS`. */
         private const val POST_JOIN_JITTER_SCALE_THRESHOLD = 10

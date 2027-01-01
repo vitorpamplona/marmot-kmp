@@ -241,6 +241,10 @@ class MarmotSyncPolicy(
             receiver.flush()
         }
 
+        // Every group's history fetch reached EOSE or its timeout: a post-join leaf rotation may go
+        // once the group goes quiet.
+        for (gid in perGroupFilters.keys) marmot.onGroupCaughtUp(gid)
+
         // A member's SelfRemove only takes effect once an admin commits it; one commit per
         // group for the whole batch.
         for ((gid, commit) in receiver.commitStagedProposals()) {

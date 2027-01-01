@@ -468,6 +468,40 @@ class DeviceGroupMembershipTest {
         }
 
     @Test
+    fun theLeafAJoinInstalledIsRotatedOnlyOnceTheChatCaughtUpAndWentQuiet() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            val c = Device(KeyPair())
+            val t0 = TimeUtils.now()
+            val chat = "e3".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val welcomes = c.manager.addMemberInvites(chat, listOf(invite(c, a), invite(c, b)), emptyList()).second
+            for (w in welcomes) {
+                a.manager.ingest(w.giftWrapEvent)
+                b.manager.ingest(w.giftWrapEvent)
+            }
+            assertTrue(b.manager.groupManager.isMember(chat))
+
+            // MDK's PostJoin starts in CatchUp: no rotation while the chat's history may still be arriving.
+            assertTrue(b.manager.refreshStaleLeaves(t0).isEmpty())
+            assertTrue(b.manager.refreshStaleLeaves(t0 + MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS).isEmpty(), "not caught up yet")
+            b.manager.onGroupCaughtUp(chat, t0)
+
+            // A Commit still arriving after the Welcome's epoch restarts the quiet period.
+            val update = c.manager.selfUpdate(chat, emptyList())
+            a.manager.ingest(update.signedEvent)
+            b.manager.ingest(update.signedEvent)
+            val input = TimeUtils.now()
+            assertTrue(b.manager.refreshStaleLeaves(input + MarmotManager.POST_JOIN_QUIET_SECS - 1).isEmpty(), "not quiet yet")
+            val ready = input + MarmotManager.POST_JOIN_GRACE_SECS + MarmotManager.POST_JOIN_QUIET_SECS
+            val rotated = b.manager.refreshStaleLeaves(ready) + b.manager.refreshStaleLeaves(ready + MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS)
+            assertEquals(listOf(chat), rotated)
+            // Committed from the current epoch: the others apply it.
+            c.manager.ingest(b.published.last())
+            assertEquals(c.manager.groupEpoch(chat), b.manager.groupEpoch(chat))
+        }
+
+    @Test
     fun aDeviceRotatesTheLeafItJoinedWithSoItsSiblingsKeepIt() =
         runBlocking<Unit> {
             val (a, b, _) = linkedPair()
@@ -495,8 +529,11 @@ class DeviceGroupMembershipTest {
                     },
                 )
 
-            // B's leaf is still its invite leaf: it rotates it within MDK's post-join jitter.
-            val rotated = b.manager.refreshStaleLeaves(t0) + b.manager.refreshStaleLeaves(t0 + MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS)
+            // B's leaf is still its invite leaf: once the chat caught up and went quiet, it rotates it
+            // within MDK's post-join jitter.
+            b.manager.onGroupCaughtUp(chat, t0)
+            val ready = t0 + MarmotManager.POST_JOIN_GRACE_SECS + MarmotManager.POST_JOIN_QUIET_SECS
+            val rotated = b.manager.refreshStaleLeaves(ready) + b.manager.refreshStaleLeaves(ready + MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS)
             assertEquals(listOf(chat), rotated)
             val commit = b.published.last()
             a.manager.ingest(commit)
@@ -510,7 +547,7 @@ class DeviceGroupMembershipTest {
                 },
                 "B's leaf is used",
             )
-            assertTrue(b.manager.refreshStaleLeaves(t0 + 3 * MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS).isEmpty(), "once")
+            assertTrue(b.manager.refreshStaleLeaves(ready + 3 * MarmotManager.POST_JOIN_ROTATION_WINDOW_SECS).isEmpty(), "once")
 
             heartbeat(a, b, until + 10)
             heartbeat(a, b, until + 10 + 2 * MarmotDeviceGroupManager.UNUSED_ADD_ACTIVITY_SECS)
