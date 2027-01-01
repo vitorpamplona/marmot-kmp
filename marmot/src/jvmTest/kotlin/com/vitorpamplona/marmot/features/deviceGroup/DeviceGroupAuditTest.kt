@@ -133,6 +133,16 @@ class DeviceGroupAuditTest {
         }
     }
 
+    /** Counts loads, each of which an app's store decrypts and decodes in full. */
+    private class CountingKeyPackageStore : PrivateKeyPackageStore {
+        private val inner = InMemoryPrivateKeyPackageStore()
+        var loads = 0
+
+        override suspend fun load(): PrivateKeyPackages? = inner.load().also { loads++ }
+
+        override suspend fun save(keyPackages: PrivateKeyPackages) = inner.save(keyPackages)
+    }
+
     private class Stores(
         val keys: KeyPair,
     ) {
@@ -140,7 +150,7 @@ class DeviceGroupAuditTest {
         val messages = SnapshotMessageStore()
         val bundles = SnapshotBundleStore()
         val trust = InMemoryDeviceGroupTrustStore()
-        val privateKeyPackages = InMemoryPrivateKeyPackageStore()
+        val privateKeyPackages = CountingKeyPackageStore()
         val membership = WatchedMembershipStore()
         val outbox = InMemoryDeviceGroupOutboxStore()
     }
@@ -536,5 +546,21 @@ class DeviceGroupAuditTest {
                 joining.join()
             }
             assertTrue(b.manager.groupManager.isMember(chat))
+        }
+
+    // ---- 3. a pass reads the private KeyPackages once, not once per chat and sibling ---------------
+
+    @Test
+    fun aPassOverManyChatsDoesNotReadThePrivateKeyPackagesPerChat() =
+        runBlocking<Unit> {
+            val (a, b, _) = chatsOfA(4)
+            a.groups.fillMissingChats(now)
+            a.groups.pacedAddNewDeviceToChats(b.slot(), now)
+            val before = a.stores.privateKeyPackages.loads
+            a.groups.fillMissingChats(now + 1)
+            a.groups.pacedAddNewDeviceToChats(b.slot(), now + MarmotDeviceGroupManager.LINKED_ADD_COOLDOWN_MAX_SECS)
+            a.groups.topUpSiblings(now + 2)
+            a.groups.keyPackageRequestsDue(now + 3)
+            assertEquals(before, a.stores.privateKeyPackages.loads, "each chat and sibling decrypted the whole record again")
         }
 }
