@@ -220,14 +220,59 @@ class MarmotGroupReInit internal constructor(
      */
     val lineageState: StateFlow<Map<HexKey, HexKey>> = lineageFlow.asStateFlow()
 
+    /** The bytes of each record in [store] as [loaded] last saw them: [save] writes only the records that differ. */
+    private var written: MutableMap<String, ByteArray> = HashMap()
+
     private suspend fun state(): ReInitStoreState =
-        loaded ?: ReInitStoreState.decode(store.load()).also {
+        loaded ?: read().also {
             loaded = it
             lineageFlow.value = it.lineage.toMap()
         }
 
+    /**
+     * [store]'s records merged, after moving an older version's single blob into records: every
+     * record written first, any record the blob does not hold deleted (a migration a crash cut
+     * short wrote them), and the blob deleted last, so a crash midway migrates again.
+     */
+    private suspend fun read(): ReInitStoreState {
+        written = HashMap()
+        val legacy = store.loadLegacy()
+        if (legacy != null) {
+            val state = ReInitStoreState.decode(legacy)
+            val records = state.records().mapValues { it.value.encode() }
+            for ((key, bytes) in records) store.save(key, bytes)
+            (store.keys() - records.keys).forEach { store.delete(it) }
+            store.deleteLegacy()
+            written.putAll(records)
+            return state
+        }
+        val records = LinkedHashMap<String, ReInitStoreState>()
+        for (key in store.keys()) {
+            val bytes = store.load(key) ?: continue
+            records[key] = ReInitStoreState.decode(bytes)
+            written[key] = bytes
+        }
+        return ReInitStoreState.merge(records)
+    }
+
+    /**
+     * Writes the records of [next] that changed, the groups' before [ReInitStoreState.GLOBAL_KEY]'s,
+     * and deletes the ones it no longer has. A write that fails leaves [loaded] unset, so the next
+     * read sees what the store holds, as a restart would.
+     */
     private suspend fun save(next: ReInitStoreState) {
-        store.save(next.encode())
+        val records = next.records().mapValues { it.value.encode() }
+        val before = written
+        loaded = null
+        val changed = records.entries.filter { (key, bytes) -> before[key]?.contentEquals(bytes) != true }.sortedBy { it.key == ReInitStoreState.GLOBAL_KEY }
+        for ((key, bytes) in changed) {
+            store.save(key, bytes)
+            before[key] = bytes
+        }
+        for (key in before.keys - records.keys) {
+            store.delete(key)
+            before.remove(key)
+        }
         loaded = next
         lineageFlow.value = next.lineage.toMap()
     }
@@ -667,7 +712,7 @@ class MarmotGroupReInit internal constructor(
                 val until = minOf(now + WELCOME_DELIVERY_WINDOW_SECS, kp.leafNode.lifetime?.notAfter ?: Long.MAX_VALUE)
                 val json = delivery.giftWrapEvent.toJson()
                 if (json.length > MAX_WELCOME_EVENT_BYTES) Log.w(TAG) { "A successor Welcome of ${nostrGroupId.take(8)}… is ${json.length} bytes, past the ${MAX_WELCOME_EVENT_BYTES}-byte event size relays are asked to take" }
-                ReInitPendingWelcome(delivery.giftWrapEvent.id, delivery.recipientPubKey, json, delivery.welcomeKind, until)
+                ReInitPendingWelcome(delivery.giftWrapEvent.id, delivery.recipientPubKey, json, delivery.welcomeKind, until, oldNostrGroupId = nostrGroupId)
             }
         // Durable before the adoption: a crash from here on resumes into this successor.
         val staged = ReInitPhase2Staged(nostrGroupId, newNostrId, successor.group.saveState().encodeTls(), deliveries)

@@ -24,32 +24,79 @@ import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.features.deviceGroup.DeviceGroupOutbox
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
 
 /**
- * Where [MarmotGroupReInit] keeps its state, as one blob: this device's unpublished ReInit
- * KeyPackage offers (with their private keys), an admin's open upgrades (with the successor
- * creator's private leaf key), the Welcomes Phase 2 still owes, the predecessor-to-successor
- * lineage, the reinitialized predecessors' retirement clocks, the ReInit Welcomes waiting for their
- * commit, the kind 462/463 messages no relay has taken yet, and a Phase 2 staged before its
- * successor was adopted. It holds private keys, so the app encrypts it at rest.
+ * Where [MarmotGroupReInit] keeps its state: this device's unpublished ReInit KeyPackage offers
+ * (with their private keys), an admin's open upgrades (with the successor creator's private leaf
+ * key), the Welcomes Phase 2 still owes, the predecessor-to-successor lineage, the reinitialized
+ * predecessors' retirement clocks, the ReInit Welcomes waiting for their commit, the kind 462/463
+ * messages no relay has taken yet, and a Phase 2 staged before its successor was adopted. It holds
+ * private keys, so the app encrypts it at rest.
+ *
+ * Kept as records by key, like [MlsGroupStateStore][com.vitorpamplona.marmot.groups.MlsGroupStateStore]:
+ * one per predecessor, keyed by its nostr group id (hex), holding everything about that group's
+ * upgrade, and [ReInitStoreState.GLOBAL_KEY] for what belongs to no one group (the accepted
+ * Welcome digests, and Welcomes an older version queued without their group). Each record is a
+ * [ReInitStoreState] holding only its part, in [ReInitStoreState.encode]'s layout. A change to one
+ * upgrade rewrites that upgrade's record alone; a change that spans records writes the groups'
+ * first and [ReInitStoreState.GLOBAL_KEY]'s last, one record at a time.
+ *
+ * Versions before the records kept the whole state as one blob ([loadLegacy]): it is read once,
+ * written out as records, then [deleteLegacy]d.
  */
 interface MarmotReInitStore {
-    /** The saved blob, null when none was ever saved. Throws when the store cannot answer. */
-    suspend fun load(): ByteArray?
+    /** The record saved under [key], null when there is none. Throws when the store cannot answer. */
+    suspend fun load(key: String): ByteArray?
 
-    suspend fun save(bytes: ByteArray)
+    /** Saves [bytes] under [key], over any record there. Durable before it returns. */
+    suspend fun save(
+        key: String,
+        bytes: ByteArray,
+    )
+
+    /** Deletes the record under [key]; one that is not there is no error. */
+    suspend fun delete(key: String)
+
+    /** The key of every record here. */
+    suspend fun keys(): Set<String>
+
+    /** The single blob (layout 1, 2 or 3) a version before the records saved, null when none. */
+    suspend fun loadLegacy(): ByteArray? = null
+
+    /** Deletes the [loadLegacy] blob, once its content is saved as records. */
+    suspend fun deleteLegacy() {}
 }
 
-/** A [MarmotReInitStore] in memory. */
-class InMemoryMarmotReInitStore : MarmotReInitStore {
+/** A [MarmotReInitStore] in memory, starting from [legacy], an older version's single blob, if given. */
+class InMemoryMarmotReInitStore(
+    legacy: ByteArray? = null,
+) : MarmotReInitStore {
+    private val records = LinkedHashMap<String, ByteArray>()
+    private val lock = Mutex()
+
     @Volatile
-    private var bytes: ByteArray? = null
+    private var legacy: ByteArray? = legacy?.copyOf()
 
-    override suspend fun load(): ByteArray? = bytes?.copyOf()
+    override suspend fun load(key: String): ByteArray? = lock.withLock { records[key]?.copyOf() }
 
-    override suspend fun save(bytes: ByteArray) {
-        this.bytes = bytes.copyOf()
+    override suspend fun save(
+        key: String,
+        bytes: ByteArray,
+    ) = lock.withLock { records[key] = bytes.copyOf() }
+
+    override suspend fun delete(key: String) {
+        lock.withLock { records.remove(key) }
+    }
+
+    override suspend fun keys(): Set<String> = lock.withLock { records.keys.toSet() }
+
+    override suspend fun loadLegacy(): ByteArray? = legacy?.copyOf()
+
+    override suspend fun deleteLegacy() {
+        legacy = null
     }
 }
 
@@ -140,7 +187,14 @@ class ReInitPendingWelcome(
     val welcomeKind: Int,
     /** MDK's `deliver_until`: `min(created + 7 days, KeyPackage not_after)`; past it the Welcome is dropped. */
     val deliverUntil: Long = Long.MAX_VALUE,
-)
+    /**
+     * The predecessor whose Phase 2 sealed it, empty when unknown (queued by a version before the
+     * store's records). Not in [ReInitStoreState.encode]'s bytes: the record's key carries it.
+     */
+    val oldNostrGroupId: String = "",
+) {
+    internal fun inGroup(nostrGroupId: String) = if (oldNostrGroupId == nostrGroupId) this else ReInitPendingWelcome(id, recipientPubKey, giftWrapJson, welcomeKind, deliverUntil, nostrGroupId)
+}
 
 /**
  * A predecessor whose ReInit settled here, and its retirement clock (`features/group-reinit.md`
@@ -256,6 +310,43 @@ class ReInitStoreState(
     ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox, owedAnswers, links, phase2)
 
     /**
+     * This state as [MarmotReInitStore]'s records: by predecessor nostr group id, each holding that
+     * group's part only, and [GLOBAL_KEY] for the accepted Welcome digests and Welcomes of no known
+     * group. Records with nothing in them are left out. [merge] puts them back together.
+     */
+    fun records(): Map<String, ReInitStoreState> {
+        fun key(nostrGroupId: String) = nostrGroupId.ifEmpty { GLOBAL_KEY }
+        val keys = LinkedHashSet<String>()
+        if (acceptedWelcomes.isNotEmpty()) keys.add(GLOBAL_KEY)
+        offers.forEach { keys.add(key(it.oldNostrGroupId)) }
+        upgrades.forEach { keys.add(key(it.nostrGroupId)) }
+        pendingWelcomes.forEach { keys.add(key(it.oldNostrGroupId)) }
+        lineage.keys.forEach { keys.add(key(it)) }
+        predecessors.forEach { keys.add(key(it.nostrGroupId)) }
+        deferredWelcomes.forEach { keys.add(key(it.oldNostrGroupId)) }
+        outbox.forEach { keys.add(key(it.nostrGroupId)) }
+        owedAnswers.forEach { keys.add(key(it.nostrGroupId)) }
+        links.forEach { keys.add(key(it.oldNostrGroupId)) }
+        phase2.forEach { keys.add(key(it.oldNostrGroupId)) }
+        return keys.associateWith { k ->
+            fun mine(nostrGroupId: String) = key(nostrGroupId) == k
+            ReInitStoreState(
+                offers = offers.filter { mine(it.oldNostrGroupId) },
+                upgrades = upgrades.filter { mine(it.nostrGroupId) },
+                pendingWelcomes = pendingWelcomes.filter { mine(it.oldNostrGroupId) },
+                lineage = lineage.filterKeys { mine(it) },
+                predecessors = predecessors.filter { mine(it.nostrGroupId) },
+                acceptedWelcomes = if (k == GLOBAL_KEY) acceptedWelcomes else emptyList(),
+                deferredWelcomes = deferredWelcomes.filter { mine(it.oldNostrGroupId) },
+                outbox = outbox.filter { mine(it.nostrGroupId) },
+                owedAnswers = owedAnswers.filter { mine(it.nostrGroupId) },
+                links = links.filter { mine(it.oldNostrGroupId) },
+                phase2 = phase2.filter { mine(it.oldNostrGroupId) },
+            )
+        }
+    }
+
+    /**
      * Layout [FORMAT_V3]: layout 2 (layout 1's fields, in its order, each record extended at its
      * end, see [decode] for the field list, then the predecessors, accepted Welcome digests,
      * deferred Welcomes, the outbox ([DeviceGroupOutbox]'s bytes), the owed answers and the lineage
@@ -350,6 +441,37 @@ class ReInitStoreState(
     }
 
     companion object {
+        /** [MarmotReInitStore]'s key for the record of what belongs to no one predecessor. */
+        const val GLOBAL_KEY = "global"
+
+        /**
+         * [records] put back together: every record's lists, [GLOBAL_KEY]'s first. A group's record
+         * names the predecessor of the Welcomes it holds.
+         */
+        fun merge(records: Map<String, ReInitStoreState>): ReInitStoreState {
+            val ordered = records.entries.sortedBy { it.key != GLOBAL_KEY }
+            val lineage = LinkedHashMap<String, String>()
+            ordered.forEach { lineage.putAll(it.value.lineage) }
+
+            fun welcomes(
+                key: String,
+                list: List<ReInitPendingWelcome>,
+            ) = if (key == GLOBAL_KEY) list else list.map { it.inGroup(key) }
+            return ReInitStoreState(
+                offers = ordered.flatMap { it.value.offers },
+                upgrades = ordered.flatMap { it.value.upgrades },
+                pendingWelcomes = ordered.flatMap { welcomes(it.key, it.value.pendingWelcomes) },
+                lineage = lineage,
+                predecessors = ordered.flatMap { it.value.predecessors },
+                acceptedWelcomes = ordered.flatMap { it.value.acceptedWelcomes },
+                deferredWelcomes = ordered.flatMap { it.value.deferredWelcomes },
+                outbox = ordered.flatMap { it.value.outbox },
+                owedAnswers = ordered.flatMap { it.value.owedAnswers },
+                links = ordered.flatMap { it.value.links },
+                phase2 = ordered.flatMap { it.value.phase2 },
+            )
+        }
+
         /** Layout 1's tag. Never written any more, always read. */
         const val FORMAT = "marmot-reinit-v1"
 
@@ -489,7 +611,7 @@ class ReInitStoreState(
                             newNostrGroupId = r.readOpaqueVarInt().decodeToString(),
                             successorState = r.readOpaqueVarInt(),
                             welcomes = readWelcomes(r, v2 = true),
-                        )
+                        ).let { staged -> ReInitPhase2Staged(staged.oldNostrGroupId, staged.newNostrGroupId, staged.successorState, staged.welcomes.map { it.inGroup(staged.oldNostrGroupId) }) }
                     }
                 } else {
                     emptyList()

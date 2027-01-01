@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -127,16 +128,18 @@ class GroupReInitRobustnessTest {
 
     /** A [MarmotReInitStore] that counts its writes and can fail one, as a process killed mid-write. */
     private class CrashingStore : MarmotReInitStore {
-        @Volatile
-        private var bytes: ByteArray? = null
+        private val records = ConcurrentHashMap<String, ByteArray>()
         var saves = 0
 
-        /** The next save whose state matches fails, once. */
+        /** The next record save whose state matches fails, once. */
         var crashWhen: ((ReInitStoreState) -> Boolean)? = null
 
-        override suspend fun load(): ByteArray? = bytes?.copyOf()
+        override suspend fun load(key: String): ByteArray? = records[key]?.copyOf()
 
-        override suspend fun save(bytes: ByteArray) {
+        override suspend fun save(
+            key: String,
+            bytes: ByteArray,
+        ) {
             crashWhen?.let { crash ->
                 if (crash(ReInitStoreState.decode(bytes))) {
                     crashWhen = null
@@ -144,10 +147,16 @@ class GroupReInitRobustnessTest {
                 }
             }
             saves++
-            this.bytes = bytes.copyOf()
+            records[key] = bytes.copyOf()
         }
 
-        fun state() = ReInitStoreState.decode(bytes)
+        override suspend fun delete(key: String) {
+            records.remove(key)
+        }
+
+        override suspend fun keys(): Set<String> = records.keys.toSet()
+
+        fun state() = ReInitStoreState.merge(records.mapValues { ReInitStoreState.decode(it.value) })
     }
 
     /** A Blossom stand-in: every upload lands at one root. */

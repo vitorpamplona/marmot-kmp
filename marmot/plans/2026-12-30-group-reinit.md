@@ -25,8 +25,10 @@ siblings (ReInit)". MDK: `cgka-engine/src/reinit.rs`, `marmot-app` auto upgrade.
   leaf bijection. `MarmotGroupPolicy` runs them on every commit: a ReInit is the sole pathless
   proposal of an active admin, outside a device group; the GroupContext origin never changes; a leaf
   proof enters a tree only through the successor's creation.
-- **Flow** (`MarmotGroupReInit`, `MarmotManager.reInit`, its state in one encrypted blob,
-  `MarmotReInitStore`, layout `marmot-reinit-v1`):
+- **Flow** (`MarmotGroupReInit`, `MarmotManager.reInit`, its state in encrypted records,
+  `MarmotReInitStore`: one per predecessor plus a `global` one, each a `ReInitStoreState` in layout
+  `marmot-reinit-v3`; a single blob of layout 1, 2 or 3 from an older version moves into records
+  on first read):
   - a member answers a 462 with a 463 (a retained offer while it has a week left, else a fresh
     single-use KeyPackage whose leaf carries the proof, `0x8014` when this client advertises it),
     at most 64 answered request ids per offer;
@@ -70,7 +72,7 @@ Each place the first pass differed from MDK 0.24.0, and what it does now:
 | Accepted Welcomes | `accepted_reinit_welcomes` digest set | the same |
 | Ordinary Welcome guards | no `0x8010` origin at epoch 1, no known successor or reinitialized id | `admitOrdinaryWelcome` |
 | Join checks | GroupContext extensions TLS-equal to the ReInit's | the same |
-| Abandonment | deadline `min(settled + 84 d 1 h, staged offers' not_after)` (committer) or the latest own offer's (member); PSK and offers erased | the same; the PSK is "erased" by refusing every later ReInit Welcome (see below) |
+| Abandonment | deadline `min(settled + 84 d 1 h, staged offers' not_after)` (committer) or the latest own offer's (member); PSK and offers erased | the same; the PSK is wiped from the predecessor's MLS state (`MlsGroup.wipeResumptionPsks`) and the wiped state saved, and every later ReInit Welcome is refused (see below) |
 | Successor notice | `Awaiting` -> `NotReceived` after a day (or the deadline), `Dismissed` | `successorStatus`, `dismissSuccessorNotice` |
 | Old-group traffic | dropped once settled (`Ignored{UnknownGroup}`) | dropped with a terminal marker (`RETIRED`) |
 | 462/463 delivery | the normal durable outbox | a durable outbox in the ReInit store (layout `marmot-reinit-v2`), flushed by `advance`; one sealed for an older epoch is dropped |
@@ -92,8 +94,9 @@ Still different, on purpose:
   follows a Welcome whose tree is by reference.
 - **The predecessor's MLS state stays.** MDK drops the OpenMLS group at settlement and keeps the
   resumption PSK in a tombstone; we keep the frozen group (the chat's history and the successor's
-  checks read it) and stop using the PSK: after the deadline, the successor joining or a dismissal,
-  no ReInit Welcome joins it. The state is in the app's encrypted store.
+  checks read it) and erase the PSK: after the deadline, the successor joining or a dismissal, its
+  resumption PSKs are zeroed in the MLS state and the wiped state saved, and no ReInit Welcome
+  joins it. The state is in the app's encrypted store.
 - **Offers are recorded only while this device runs an upgrade.** MDK records every valid offer in
   the engine; ours would only ever be read by our own upgrade, and a member re-sends the same
   retained KeyPackage when asked again.

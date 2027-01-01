@@ -58,6 +58,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -322,6 +323,128 @@ class GroupReInitFlowTest {
         }
 
     private fun ByteArray.containsRun(needle: ByteArray): Boolean = (0..size - needle.size).any { i -> needle.indices.all { this[i + it] == needle[it] } }
+
+    /** A [MarmotReInitStore] that records every write, by key. */
+    private class RecordingStore(
+        legacy: ByteArray? = null,
+    ) : MarmotReInitStore {
+        val inner = InMemoryMarmotReInitStore(legacy)
+        val writes = mutableListOf<String>()
+        val deletes = mutableListOf<String>()
+
+        override suspend fun load(key: String) = inner.load(key)
+
+        override suspend fun save(
+            key: String,
+            bytes: ByteArray,
+        ) {
+            writes.add(key)
+            inner.save(key, bytes)
+        }
+
+        override suspend fun delete(key: String) {
+            deletes.add(key)
+            inner.delete(key)
+        }
+
+        override suspend fun keys() = inner.keys()
+
+        override suspend fun loadLegacy() = inner.loadLegacy()
+
+        override suspend fun deleteLegacy() = inner.deleteLegacy()
+    }
+
+    private fun welcome(
+        id: Int,
+        group: String,
+    ) = ReInitPendingWelcome(id.toString(16).padStart(64, '0'), "0c".repeat(32), "{\"kind\":1059,\"big\":\"${"x".repeat(4096)}\"}", 444, Long.MAX_VALUE, group)
+
+    /**
+     * Finding 9: the store keeps a record per upgrade, so a change to one upgrade's Welcomes writes
+     * that upgrade's record and nothing else, however many other upgrades hold Welcomes.
+     */
+    @Test
+    fun oneUpgradesChangeWritesOnlyItsOwnRecord() =
+        runBlocking<Unit> {
+            val a = "a1".repeat(32)
+            val b = "b2".repeat(32)
+            val c = "c3".repeat(32)
+            val state =
+                ReInitStoreState(
+                    pendingWelcomes = listOf(welcome(1, a), welcome(2, a), welcome(3, b), welcome(4, b), welcome(5, c)),
+                    lineage = mapOf(a to "d4".repeat(32), b to "e5".repeat(32), c to "f6".repeat(32)),
+                    acceptedWelcomes = listOf("07".repeat(32)),
+                )
+            val store = RecordingStore()
+            state.records().forEach { (key, record) -> store.inner.save(key, record.encode()) }
+            assertEquals(setOf(a, b, c, ReInitStoreState.GLOBAL_KEY), store.keys())
+            val bBefore = store.load(b)!!.copyOf()
+            val cBefore = store.load(c)!!.copyOf()
+
+            val alice = Member()
+            alice.manager.reInit.store = store
+            alice.manager.reInit.restore()
+            assertEquals(mapOf(a to "d4".repeat(32), b to "e5".repeat(32), c to "f6".repeat(32)), alice.manager.reInit.lineage())
+            assertTrue(store.writes.isEmpty(), "reading writes nothing")
+
+            alice.manager.reInit.welcomeDelivered(welcome(1, a).id)
+            assertEquals(listOf(a), store.writes, "only the upgrade whose Welcome went out is rewritten")
+            assertTrue(store.deletes.isEmpty())
+            assertContentEquals(bBefore, store.load(b))
+            assertContentEquals(cBefore, store.load(c))
+
+            // C's last Welcome delivered: its record keeps only its lineage, and nothing else is written.
+            store.writes.clear()
+            alice.manager.reInit.welcomeDelivered(welcome(5, c).id)
+            assertEquals(listOf(c), store.writes)
+            assertContentEquals(bBefore, store.load(b))
+
+            // A restart reads the same state back, each Welcome still named after its upgrade.
+            val again = Member()
+            again.manager.reInit.store = store
+            again.manager.reInit.restore()
+            assertEquals(mapOf(a to "d4".repeat(32), b to "e5".repeat(32), c to "f6".repeat(32)), again.manager.reInit.lineage())
+            val back = ReInitStoreState.merge(store.keys().associateWith { ReInitStoreState.decode(store.load(it)) })
+            assertEquals(listOf(welcome(2, a).id to a, welcome(3, b).id to b, welcome(4, b).id to b), back.pendingWelcomes.map { it.id to it.oldNostrGroupId }.sortedBy { it.first })
+            assertEquals(listOf("07".repeat(32)), back.acceptedWelcomes)
+        }
+
+    /** A store an older version wrote as one blob (layout 1, 2 or 3) moves into records on first read. */
+    @Test
+    fun aSingleBlobStoreMovesIntoRecords() =
+        runBlocking<Unit> {
+            val a = "a1".repeat(32)
+            val b = "b2".repeat(32)
+            // As layout 3 held it: the Welcomes name no upgrade.
+            val legacy =
+                ReInitStoreState(
+                    pendingWelcomes = listOf(welcome(1, ""), welcome(2, "")),
+                    lineage = mapOf(a to "d4".repeat(32)),
+                    predecessors = listOf(ReInitPredecessor(b, 1_700_000_000, 1_700_600_000)),
+                    acceptedWelcomes = listOf("07".repeat(32)),
+                ).encode()
+            assertTrue(legacy.decodeToString().contains(ReInitStoreState.FORMAT_V3))
+            val store = RecordingStore(legacy)
+            val alice = Member()
+            alice.manager.reInit.store = store
+            alice.manager.reInit.restore()
+
+            assertNull(store.loadLegacy(), "the blob is gone once its records are written")
+            assertEquals(setOf(a, b, ReInitStoreState.GLOBAL_KEY), store.keys())
+            assertEquals(mapOf(a to "d4".repeat(32)), alice.manager.reInit.lineage())
+            assertEquals(
+                1_700_600_000,
+                alice.manager.reInit
+                    .predecessorRecord(b)
+                    ?.abandonmentDeadline,
+            )
+            // Welcomes of no known upgrade stay in the global record, and a delivery writes only it.
+            assertEquals(2, ReInitStoreState.decode(store.load(ReInitStoreState.GLOBAL_KEY)).pendingWelcomes.size)
+            store.writes.clear()
+            alice.manager.reInit.welcomeDelivered(welcome(1, "").id)
+            assertEquals(listOf(ReInitStoreState.GLOBAL_KEY), store.writes)
+            assertEquals(listOf(welcome(2, "").id), ReInitStoreState.decode(store.load(ReInitStoreState.GLOBAL_KEY)).pendingWelcomes.map { it.id })
+        }
 
     @Test
     fun aBackupOfThePredecessorRestoresIntoTheSuccessorThroughItsReInitLink() =

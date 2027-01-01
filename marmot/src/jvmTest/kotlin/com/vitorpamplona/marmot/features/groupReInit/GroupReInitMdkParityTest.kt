@@ -106,7 +106,7 @@ class GroupReInitMdkParityTest {
 
         suspend fun settle() = manager.driveConvergenceToSettlement(pollMs = 5)
 
-        suspend fun stored(): ReInitStoreState = ReInitStoreState.decode(manager.reInit.store.load())
+        suspend fun stored(): ReInitStoreState = manager.reInit.store.let { store -> ReInitStoreState.merge(store.keys().associateWith { ReInitStoreState.decode(store.load(it)) }) }
     }
 
     private suspend fun classicalGroup(vararg members: Member) {
@@ -176,10 +176,8 @@ class GroupReInitMdkParityTest {
             bob.sync(mark)
             // A one-shot client (`amy`) exits inside the jitter: the answer it owes is in the store.
             assertEquals(1, bob.stored().owedAnswers.size)
-            val bytes =
-                bob.manager.reInit.store
-                    .load()
-            bob.manager.reInit.store = InMemoryMarmotReInitStore().also { it.save(bytes!!) }
+            // A restart of a version before the store's records: the whole state as one blob.
+            bob.manager.reInit.store = InMemoryMarmotReInitStore(legacy = bob.stored().encode())
             bob.manager.reInit.restore()
             // The one-shot client's verbs send what is owed without running the admin timer.
             assertEquals(1, bob.manager.reInit.sendOwed(now + 61))
@@ -548,7 +546,7 @@ class GroupReInitMdkParityTest {
                 assertEquals(1, member.stored().links.size)
             }
             // A link the store lacks (a layout-1 device) is read off the successor's origin.
-            bob.manager.reInit.store = InMemoryMarmotReInitStore().also { it.save(bob.stored().copy(links = emptyList()).encode()) }
+            bob.manager.reInit.store = InMemoryMarmotReInitStore(legacy = bob.stored().copy(links = emptyList()).encode())
             bob.manager.reInit.restore()
             assertEquals(
                 oldEpoch + 1,
