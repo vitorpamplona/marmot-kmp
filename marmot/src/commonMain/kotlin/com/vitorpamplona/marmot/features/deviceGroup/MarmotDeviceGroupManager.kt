@@ -3140,6 +3140,7 @@ class MarmotDeviceGroupManager internal constructor(
         return try {
             m.requireAccountDevices(chat).also { accountDevicesActivationDue.remove(chat) }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.w(TAG, "could not turn account-devices on in $chat", e)
             accountDevicesActivationDue[chat] = now + LINKED_ADD_FAILURE_BACKOFF_SECS
             null

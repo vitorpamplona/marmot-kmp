@@ -21,6 +21,8 @@
 package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.marmot.OutboundGroupEvent
+import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
+import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
 import com.vitorpamplona.marmot.client.MarmotManager
@@ -31,17 +33,21 @@ import com.vitorpamplona.marmot.client.ingest
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
+import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -55,10 +61,25 @@ class DeviceGroupAuditTest {
     private val now = 1_800_000_000L
     private val relays = listOf("wss://relay.invalid")
 
+    /** A state store whose saves can be made to throw [failSaves]. */
+    private class FaultyStateStore(
+        private val inner: SnapshotStateStore = SnapshotStateStore(),
+    ) : MlsGroupStateStore by inner {
+        var failSaves: (() -> Nothing)? = null
+
+        override suspend fun save(
+            nostrGroupId: String,
+            state: ByteArray,
+        ) {
+            failSaves?.invoke()
+            inner.save(nostrGroupId, state)
+        }
+    }
+
     private class Stores(
         val keys: KeyPair,
     ) {
-        val mls = SnapshotStateStore()
+        val mls = FaultyStateStore()
         val messages = SnapshotMessageStore()
         val bundles = SnapshotBundleStore()
         val trust = InMemoryDeviceGroupTrustStore()
@@ -74,13 +95,16 @@ class DeviceGroupAuditTest {
         constructor(keys: KeyPair, deviceGroups: Boolean = true) : this(Stores(keys), deviceGroups)
 
         val signer = NostrSignerInternal(stores.keys)
+
+        /** What the relays answer a publish: true by default. */
+        var relayAnswer: suspend () -> Boolean = { true }
         val manager =
             MarmotManager(
                 signer,
                 stores.mls,
                 stores.messages,
                 stores.bundles,
-                publisher = ACCEPTING_RELAY,
+                publisher = { _, _ -> relayAnswer() },
                 deviceGroupConfig =
                     if (deviceGroups) {
                         MarmotDeviceGroupConfig(stores.trust, stores.privateKeyPackages, relays, outboxStore = stores.outbox, membershipStore = stores.membership)
@@ -233,5 +257,29 @@ class DeviceGroupAuditTest {
             assertNull(b2.groups.roster())
             b2.groups.refresh()
             assertEquals(listOf(stash), b2.groups.membership().stashed)
+        }
+
+    // ---- 10. a cancellation while turning account-devices on propagates ---------------------------
+
+    @Test
+    fun aCancellationWhileTurningAccountDevicesOnIsNotSwallowed() =
+        runBlocking<Unit> {
+            val (a, _) = linkedPair()
+            val c = Device(KeyPair())
+            c.groups.start()
+            val old = MarmotManager(NostrSignerInternal(KeyPair()), SnapshotStateStore(), SnapshotMessageStore(), SnapshotBundleStore(), publisher = ACCEPTING_RELAY, supportedComponents = CurrentProfileGroupFactory.SUPPORTED_COMPONENTS - AccountDevicesV1.COMPONENT_ID)
+            val oldKp = old.generateKeyPackageEvent(relays = emptyList())
+            val chat = "c7".repeat(32)
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            val welcomes = a.manager.addMemberInvites(chat, listOf(invite(c), MarmotManager.MemberInvite(old.signer.pubKey, Base64.decode(oldKp.content), oldKp.id)), emptyList()).second
+            c.manager.ingest(welcomes.first { it.recipientPubKey == c.signer.pubKey }.giftWrapEvent)
+            c.manager.ingest(a.manager.removeAccount(chat, old.signer.pubKey).signedEvent)
+            assertFalse(a.manager.requiresAccountDevices(chat))
+            a.stores.mls.failSaves = { throw CancellationException("the tick was cancelled") }
+            val start = now + 2 * MarmotDeviceGroupManager.MIGRATION_DELAY_MAX_SECS
+            assertFailsWith<CancellationException> {
+                a.groups.accountDevicesActivationsDue(start)
+                a.groups.accountDevicesActivationsDue(start + MarmotDeviceGroupManager.MIGRATION_DELAY_MAX_SECS)
+            }
         }
 }
