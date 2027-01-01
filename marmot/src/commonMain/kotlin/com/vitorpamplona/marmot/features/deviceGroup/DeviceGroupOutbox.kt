@@ -25,6 +25,7 @@ import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.HexKey
 
 /**
  * Pending device-group outbound events persisted across restarts (`marmot-kmp#32`): answers to
@@ -117,6 +118,24 @@ interface DeviceGroupOutboxStore {
     suspend fun load(): DeviceGroupOutbox?
 
     suspend fun save(outbox: DeviceGroupOutbox)
+
+    /**
+     * Change only some entries: drop those whose `signedEvent.id` is in [removed] (one it does not
+     * hold is no error), then add [added] at the end, in order. The outbox holds up to
+     * [DeviceGroupOutbox.MAX_EVENTS] entries, history deliveries of up to 32 KiB among them, and
+     * rewriting all of them with [save] for each one queued or acknowledged costs megabytes a step.
+     * A store that keeps each entry as its own record overrides this; [load] MUST then return the
+     * outbox with the change applied, in order, [save] MUST still replace all of it, and the write
+     * MUST be durable before this returns. The persisted layout of [DeviceGroupOutbox] is untouched:
+     * a store that overrides this keeps its entries its own way.
+     *
+     * @return false when this store does not implement it, having changed nothing: the caller then
+     *   falls back to [save].
+     */
+    suspend fun update(
+        added: List<OutboundGroupEvent>,
+        removed: Collection<HexKey>,
+    ): Boolean = false
 }
 
 /** A [DeviceGroupOutboxStore] in memory, for tests and headless runs. */

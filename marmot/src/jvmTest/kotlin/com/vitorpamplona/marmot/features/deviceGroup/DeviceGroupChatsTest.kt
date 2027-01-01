@@ -29,6 +29,7 @@ import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.appComponents.RejectionReasonV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
+import com.vitorpamplona.marmot.client.MarmotInvitation
 import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
@@ -325,6 +326,131 @@ class DeviceGroupChatsTest {
             assertFalse(held.accept)
             val leave = b.groups.drainOutbox().single()
             assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(leave.signedEvent))
+            // B's copy is gone, and with it the invitation B's user was asked about.
+            assertNull(b.manager.invitation(chat))
+        }
+
+    @Test
+    fun anInviteWaitsForTheUserAndAnAcceptOnOneDeviceSettlesTheOther() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "b1".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(c, a), invite(c, b)), emptyList())
+            a.manager.ingest(welcomes[0].giftWrapEvent)
+            b.manager.ingest(welcomes[1].giftWrapEvent)
+
+            // Joined natively on both, and asking on both: C invited the account.
+            val onA = assertNotNull(a.manager.invitation(chat))
+            assertTrue(onA.isPending)
+            assertEquals(c.signer.pubKey, onA.inviter)
+            assertEquals(listOf(chat), b.manager.pendingInvitations().map { it.nostrGroupId })
+
+            // A's user accepts: one update for the shared generation; B's copy is settled by it.
+            val updates = a.manager.acceptInvitation(chat, now)
+            assertEquals(1, updates.size)
+            val accepted = assertNotNull(a.manager.invitation(chat))
+            assertEquals(MarmotInvitation.State.ACCEPTED, accepted.state)
+            assertFalse(accepted.acceptedOnOtherDevice)
+            assertTrue(b.manager.invitation(chat)!!.isPending)
+            b.ingest(updates)
+            val onB = assertNotNull(b.manager.invitation(chat))
+            assertEquals(MarmotInvitation.State.ACCEPTED, onB.state)
+            assertTrue(onB.acceptedOnOtherDevice, "B tells its user the chat was accepted elsewhere")
+            assertEquals(c.signer.pubKey, onB.inviter)
+            assertTrue(b.manager.pendingInvitations().isEmpty())
+            b.manager.acknowledgeInvitation(chat)
+            assertFalse(b.manager.invitation(chat)!!.acceptedOnOtherDevice)
+
+            // Accepting again is nothing new.
+            assertTrue(a.manager.acceptInvitation(chat, now).isEmpty())
+            val mlsId =
+                a.manager.groupManager
+                    .getGroup(chat)!!
+                    .groupId
+                    .toHexKey()
+            val gen = a.groups.smallState().generations[mlsId]
+            assertEquals(1L, (a.groups.smallState().held("$mlsId/invite/$gen") as SmallStateItem.Invite).version)
+        }
+
+    @Test
+    fun aSiblingAddForwardsTheInviterAndTheDecision() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            a.groups.start()
+            b.groups.start()
+            // Two chats C invited A to before B existed: A's user accepted the first only.
+            val c = Device(KeyPair(), deviceGroups = false)
+            val acceptedChat = "b2".repeat(32)
+            val pendingChat = "b3".repeat(32)
+            for (chat in listOf(acceptedChat, pendingChat)) {
+                c.manager.createCurrentProfileGroup(chat, relays, null)
+                a.manager.ingest(
+                    c.manager
+                        .addMemberInvites(chat, listOf(invite(c, a)), emptyList())
+                        .second
+                        .single()
+                        .giftWrapEvent,
+                )
+                assertTrue(a.manager.invitation(chat)!!.isPending)
+            }
+            // No device group yet: the acceptance is held for the next broadcast.
+            assertTrue(a.manager.acceptInvitation(acceptedChat, now).isEmpty())
+
+            val linked = pair(a, b)
+            val founding = a.groups.approve(linked.link, Base64.decode(linked.keyPackage.content), b.slot(), "B", now)
+            a.groups.applyStaged(founding)
+            b.groups.joinLinkWelcome(founding.welcomeBytes!!, linked.bundle, now)
+            a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
+            a.ingest(b.groups.topUpSiblings(now))
+            // A's invitation decisions reach B before the Adds (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
+
+            val adds = a.groups.addNewDeviceToChats(b.slot(), now)
+            assertEquals(2, adds.size)
+            for (add in adds) {
+                c.manager.ingest(add.result.event!!.signedEvent)
+                b.ingest(add.deviceGroupEvents)
+            }
+
+            // Both copies carry C as their inviter; the accepted one arrives settled, the other asks.
+            val settled = assertNotNull(b.manager.invitation(acceptedChat))
+            assertEquals(c.signer.pubKey, settled.inviter)
+            assertEquals(MarmotInvitation.State.ACCEPTED, settled.state)
+            assertTrue(settled.acceptedOnOtherDevice)
+            val asking = assertNotNull(b.manager.invitation(pendingChat))
+            assertEquals(c.signer.pubKey, asking.inviter)
+            assertTrue(asking.isPending)
+
+            // B's user accepts there; A, still asking, follows.
+            val fromB = b.manager.acceptInvitation(pendingChat, now)
+            assertEquals(1, fromB.size)
+            a.ingest(fromB)
+            assertEquals(MarmotInvitation.State.ACCEPTED, a.manager.invitation(pendingChat)!!.state)
+        }
+
+    @Test
+    fun withoutADeviceGroupAnInviteStillAsksAndAFoundedChatDoesNot() =
+        runBlocking<Unit> {
+            val a = Device(KeyPair(), deviceGroups = false)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "b4".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            a.manager.ingest(
+                c.manager
+                    .addMemberInvites(chat, listOf(invite(c, a)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            assertTrue(a.manager.invitation(chat)!!.isPending)
+            assertNull(c.manager.invitation(chat), "the founder is not invited")
+            assertTrue(a.manager.acceptInvitation(chat, now).isEmpty())
+            assertEquals(MarmotInvitation.State.ACCEPTED, a.manager.invitation(chat)!!.state)
+            assertFalse(a.manager.invitation(chat)!!.acceptedOnOtherDevice)
         }
 
     @Test
@@ -344,6 +470,10 @@ class DeviceGroupChatsTest {
                     .toHexKey()
             assertEquals(a.groups.smallState().generations[mlsId], b.groups.smallState().generations[mlsId])
             assertTrue((a.groups.smallState().held("$mlsId/invite/${a.groups.smallState().generations[mlsId]}") as SmallStateItem.Invite).accept)
+            // The founder's acceptance reached B ahead of its Welcome: no invitation to answer there.
+            val onB = assertNotNull(b.manager.invitation(chat))
+            assertEquals(MarmotInvitation.State.ACCEPTED, onB.state)
+            assertFalse(onB.acceptedOnOtherDevice)
 
             b.ingest(a.groups.changeSetting(chat, "pin", "true", now))
             b.ingest(a.groups.markRead(chat, 1, now, "ee".repeat(32), now))
@@ -434,7 +564,12 @@ class DeviceGroupChatsTest {
             val real = TimeUtils.now()
             a.ingest(b.groups.topUpSiblings(real - 1000))
             val chat = "a9".repeat(32)
-            a.groups.createChat(chat, relays, null, listOf(invite(a, c)), real - 1000) // its 461 is lost
+            val carrier =
+                a.groups
+                    .createChat(chat, relays, null, listOf(invite(a, c)), real - 1000)
+                    .deviceGroupEvents
+                    .last() // its 461, after the founder's implicit accept, is lost
+            a.groups.onDeviceGroupEventPublished(carrier.signedEvent.id, accepted = true, at = real - 1000)
             assertTrue(a.groups.siblingWelcomeRepairs(real).isEmpty(), "not due before B has run")
             b.groups.heartbeatSent(0)
             a.ingest(listOf(assertNotNull(b.groups.heartbeatDue(real - 100))))
@@ -474,7 +609,9 @@ class DeviceGroupChatsTest {
             c.manager.ingest(retag.signedEvent)
             assertEquals(listOf<DeviceTagV1.Claim>(DeviceTagV1.Claim.Device(a.slot())), a.groups.claims(chat))
 
-            // B goes quiet: inactive after 30 days, removed after 90.
+            // B goes quiet: inactive after 30 days of caught-up passes, removed after 90.
+            val day = 24 * 3600L
+            for (d in 0 until 30) assertNull(a.groups.stageInactivity(now + d * day))
             assertNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.INACTIVE_AFTER_SECS - 1))
             val inactive = assertNotNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.INACTIVE_AFTER_SECS))
             b.manager.ingest(assertNotNull(a.groups.applyStaged(inactive).event).signedEvent)
@@ -485,6 +622,7 @@ class DeviceGroupChatsTest {
                     .device(b.slot())!!
                     .status,
             )
+            for (d in 31 until 90) assertNull(a.groups.stageInactivity(now + d * day))
             val out = assertNotNull(a.groups.stageInactivity(now + MarmotDeviceGroupManager.REMOVE_INACTIVE_AFTER_SECS))
             b.manager.ingest(assertNotNull(a.groups.applyStaged(out).event).signedEvent)
             assertNull(a.groups.roster()!!.device(b.slot()))
@@ -585,6 +723,8 @@ class DeviceGroupChatsTest {
 
             // A's leaf in the old chat predates its tag, so the chat does not read A as a device yet,
             // but a same-account Add of B still goes through; C applies it.
+            // A's invitation decisions reach B before the Add (mdk#3556).
+            a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
             val adds = a.groups.addNewDeviceToChats(b.slot(), now)
             assertEquals(1, adds.size)
             c.manager.ingest(

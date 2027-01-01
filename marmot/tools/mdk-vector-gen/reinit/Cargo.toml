@@ -1,0 +1,36 @@
+# The ReInit vectors run MDK itself, not bare OpenMLS: its cgka-engine, through
+# the conformance simulator's harness clients. So this is its own crate, pinned
+# to the MDK release White Noise ships, and it builds against MDK's workspace
+# (its patches and its Cargo.lock, copied here). Keep `tag` and `rev` in lockstep
+# with MDK's root Cargo.toml when MDK moves.
+[package]
+name = "mdk-reinit-gen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cgka-conformance-simulator = { git = "https://github.com/marmot-protocol/mdk.git", tag = "v0.24.0" }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk.git", tag = "v0.24.0" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", tag = "v0.24.0" }
+storage-sqlite = { git = "https://github.com/marmot-protocol/mdk.git", tag = "v0.24.0" }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft", "unchecked-conversions"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+tls_codec = "~0.5"
+tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
+hex = "0.4"
+serde_json = "1"
+base64 = "0.22"
+
+[[bin]]
+name = "mdk-reinit-gen"
+path = "src/main.rs"
+
+[[bin]]
+name = "verify-amethyst-reinit"
+path = "src/verify_amethyst_reinit.rs"
+
+# MDK's own [patch.crates-io], which a dependent has to repeat.
+[patch.crates-io]
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }

@@ -26,6 +26,7 @@ import com.vitorpamplona.crypto.xwing.XWingKeyPair
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV3
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
+import com.vitorpamplona.marmot.features.groupReInit.GroupReInitRules
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -102,6 +103,11 @@ object CurrentProfileGroupFactory {
             // preconditions for listing it. A KeyPackage lists it only with its entry (see
             // [createKeyPackage]); in a group leaf it is a support claim and never required.
             AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1,
+            // `0x8010` group reinit (`features/group-reinit.md`): this client answers kind 462
+            // requests, follows a ReInit into its successor, and as an admin upgrades `0x0001`
+            // groups to `0x0020` (`MarmotGroupReInit`). Advertised only by a device that runs a
+            // suite it could upgrade to ([withReInitAdvertisement]).
+            GroupReInitV1.COMPONENT_ID,
         )
 
     /**
@@ -138,6 +144,19 @@ object CurrentProfileGroupFactory {
         ciphersuite: MlsCiphersuite,
         supported: Collection<Int>,
     ): List<Int> = (listOf(MlsCiphersuite.DEFAULT.id, ciphersuite.id) + supported).distinct().filter { it == ciphersuite.id || it == MlsCiphersuite.DEFAULT.id || MlsCipherSuite.forIdOrNull(it) != null }
+
+    /**
+     * [components] as a device running [ciphersuites] advertises them: `0x8010` only when one of
+     * them is a suite a ReInit could move a group up to (MDK: a device configured for `0x0001`
+     * alone upgrades nothing and advertises no `0x8010`).
+     */
+    fun withReInitAdvertisement(
+        components: List<Int>,
+        ciphersuites: Collection<Int>,
+    ): List<Int> {
+        val upgradable = ciphersuites.any { suite -> MlsCiphersuite.entries.any { from -> GroupReInitRules.isAllowedUpgrade(from.id, suite) } }
+        return if (upgradable) components else components - GroupReInitV1.COMPONENT_ID
+    }
 
     private fun MlsCiphersuite.engineOrThrow(): MlsCipherSuite = engine ?: throw IllegalArgumentException("ciphersuite $code is not one Marmot runs")
 
@@ -297,13 +316,14 @@ object CurrentProfileGroupFactory {
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): KeyPackageBundle {
         val identity = signer.pubKey.hexToByteArray()
+        val advertised = withReInitAdvertisement(supportedComponents, advertisedCiphersuites(ciphersuite, supportedCiphersuites))
         val leafSupported =
             if (welcomeWrapKey == null) {
-                supportedComponents - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
-            } else if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in supportedComponents) {
-                supportedComponents
+                advertised - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
+            } else if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in advertised) {
+                advertised
             } else {
-                supportedComponents + AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
+                advertised + AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
             }
         val leaf = newLeafIdentity(signer, ciphersuite, leafSupported, pqIdentity, leafComponents)
 
@@ -465,7 +485,7 @@ object CurrentProfileGroupFactory {
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): MlsGroup {
         val identity = signer.pubKey.hexToByteArray()
-        val leaf = newLeafIdentity(signer, ciphersuite, supportedComponents, pqIdentity, leafComponents)
+        val leaf = newLeafIdentity(signer, ciphersuite, withReInitAdvertisement(supportedComponents, advertisedCiphersuites(ciphersuite, supportedCiphersuites)), pqIdentity, leafComponents)
 
         val dictionary =
             MarmotGroupState.buildDictionary(

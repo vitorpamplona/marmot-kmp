@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.GroupLifecycleV1
+import com.vitorpamplona.marmot.appComponents.GroupReInitV1
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
@@ -43,7 +44,9 @@ import com.vitorpamplona.mls.framing.PrivateMessage
 import com.vitorpamplona.mls.framing.PublicMessage
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.DecryptedMessage
+import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.MlsGroupPolicy
 import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.group.OwnSenderRatchet
 import com.vitorpamplona.mls.group.RetainedEpochSecrets
@@ -511,9 +514,31 @@ class MlsGroupManager(
          * throws to refuse the join, which then leaves nothing behind.
          */
         admit: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null,
+        /**
+         * Told the Welcome's author account, the identity of the leaf that signed its GroupInfo
+         * (`protocol-core/joining.md`), once the join checks passed: a kind 442 Welcome's rumor is
+         * anonymous, so this is where an invitation learns who sent it.
+         */
+        onWelcomeAuthor: ((HexKey?) -> Unit)? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
-            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
+            var author: HexKey? = null
+            val policy =
+                if (onWelcomeAuthor == null) {
+                    MarmotGroupPolicy
+                } else {
+                    object : MlsGroupPolicy by MarmotGroupPolicy {
+                        override fun validateJoin(
+                            group: GroupView,
+                            groupInfoSigner: Int,
+                            groupInfoExtensions: List<Extension>,
+                        ) {
+                            MarmotGroupPolicy.validateJoin(group, groupInfoSigner, groupInfoExtensions)
+                            author = group.memberIdentityHex(groupInfoSigner)
+                        }
+                    }
+                }
+            val group = MlsGroup.processWelcome(welcomeBytes, bundle, policy, ratchetTree)
 
             val derivedId =
                 group.currentNostrGroupId()
@@ -538,6 +563,7 @@ class MlsGroupManager(
             admit?.invoke(group, derivedId)
 
             putGroup(derivedId, group)
+            onWelcomeAuthor?.invoke(author)
 
             // init_key is consumed — the bundle's initPrivateKey should not be
             // reused. Caller must discard the bundle and rotate KeyPackages.
@@ -974,7 +1000,19 @@ class MlsGroupManager(
         if (!group.currentGroupState().isCurrentProfile) return emptySet()
         val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return emptySet()
         val advertised = leafSupportedComponents(mine)
-        return supportedComponents.filterNot { it in advertised }.toSet()
+        return CurrentProfileGroupFactory.withReInitAdvertisement(supportedComponents, supportedCiphersuites).filterNot { it in advertised }.toSet()
+    }
+
+    /**
+     * Whether this device's leaf in [nostrGroupId] still carries the `0x8010` leaf proof it joined a
+     * ReInit successor with, past epoch 1: `features/group-reinit.md` "Delivery and post-join
+     * continuity" strips it on the first self-update from epoch 2 on.
+     */
+    fun ownLeafCarriesReInitProof(nostrGroupId: HexKey): Boolean {
+        val group = groups[nostrGroupId] ?: return false
+        if (group.epoch < 2) return false
+        val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return false
+        return GroupReInitV1.leafCarries(mine)
     }
 
     /**
@@ -1022,13 +1060,14 @@ class MlsGroupManager(
         val mine =
             clone.members().firstOrNull { it.first == clone.leafIndex }?.second
                 ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
-        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
+        // A ReInit successor's leaf proof is for the join alone: the refreshed leaf drops it.
+        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions).without(GroupReInitV1.COMPONENT_ID)
         if (accountProofV3 != null) dictionary = dictionary.with(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3, accountProofV3)
         val carriesV3 = dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
         // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
         // withdraw support the group may require, or the downgrade check refuses it every time.
         // `0x8011` is advertised exactly when the leaf carries its entry.
-        val advertised = (leafSupportedComponents(mine) + supportedComponents).toList()
+        val advertised = (leafSupportedComponents(mine) + CurrentProfileGroupFactory.withReInitAdvertisement(supportedComponents, supportedCiphersuites)).toList()
         val refreshed =
             dictionary.with(
                 ComponentsList.APP_COMPONENTS_ID,
@@ -1508,6 +1547,21 @@ class MlsGroupManager(
             removeGroupStateUnlocked(nostrGroupId)
         }
 
+    /**
+     * Erases [nostrGroupId]'s resumption PSKs ([MlsGroup.wipeResumptionPsks]) and saves the wiped
+     * state over the stored one: for a predecessor a ReInit retired, so neither memory nor the
+     * store keeps the secret that founds or joins its successor. Returns false when the group is
+     * not held here; a group already wiped is not saved again.
+     */
+    suspend fun wipeResumptionPsks(nostrGroupId: HexKey): Boolean =
+        mutex.withLock {
+            val group = groups[nostrGroupId] ?: return@withLock false
+            if (group.resumptionPskWiped) return@withLock true
+            group.wipeResumptionPsks()
+            persistGroup(nostrGroupId)
+            true
+        }
+
     private suspend fun removeGroupStateUnlocked(nostrGroupId: HexKey) {
         groups = groups - nostrGroupId
         retainedEpochs = retainedEpochs - nostrGroupId
@@ -1916,6 +1970,47 @@ fun selfRemoveSenders(state: MlsGroupState): Set<HexKey> {
             if (leaf !in 0 until tree.leafCount) return@mapNotNull null
             (tree.getLeaf(leaf)?.credential as? Credential.Basic)?.identity?.toHexKey()
         }.toSet()
+}
+
+/**
+ * The leaves whose own `SelfRemove` is in [state]'s proposal pool, as the tree holds them: the
+ * device a Commit sweeping that pool removes because it left (`device-group.md`, "Private sibling Add
+ * admission"). Empty when the tree does not read.
+ */
+fun selfRemoveLeaves(state: MlsGroupState): List<LeafNode> {
+    val leaves = state.pendingProposals.filter { it.proposal is Proposal.SelfRemove }.map { it.senderLeafIndex }
+    if (leaves.isEmpty()) return emptyList()
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree for pooled SelfRemove leaves", e)
+            return emptyList()
+        }
+    return leaves.mapNotNull { leaf -> if (leaf in 0 until tree.leafCount) tree.getLeaf(leaf) else null }
+}
+
+/**
+ * The [leaves] no longer in [state]'s tree: of the pooled SelfRemove leaves read before a Commit
+ * merged, the ones it actually removed. A Commit that did not sweep the pool (its committer never
+ * saw the proposal) leaves them in the tree, and the pool is cleared all the same. [stateAfter] is
+ * read only when there are leaves. Every leaf when the group is gone; none when the tree does not read.
+ */
+fun leavesGoneFrom(
+    leaves: List<LeafNode>,
+    stateAfter: () -> MlsGroupState?,
+): List<LeafNode> {
+    if (leaves.isEmpty()) return leaves
+    val state = stateAfter() ?: return leaves
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree after a Commit", e)
+            return emptyList()
+        }
+    val present = (0 until tree.leafCount).mapNotNull { tree.getLeaf(it)?.signatureKey }
+    return leaves.filter { leaf -> present.none { it.contentEquals(leaf.signatureKey) } }
 }
 
 /**

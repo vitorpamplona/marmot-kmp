@@ -79,9 +79,44 @@ The engine moved to vitorpamplona/mls-kmp, and so did this vector and the
 checked out beside this repo. The generator stays here, in one crate with
 `marmot-profile-gen`, because both must track the same MDK OpenMLS pin.
 
+### `backup/` → `marmot/backups/`
+
+Account-sync backups, written and read by MDK's own `marmot-app` code rather than this crate's
+OpenMLS pin: `backup/gen.sh` runs `backup/backup_vectors.rs` as a test module inside a scratch
+clone of MDK at its release tag. See `backup/README.md`.
+
 ### `emit-joiner-kp`, `verify-amethyst`
 
 Debug helpers for driving one side of a join by hand.
+
+### `reinit/`: `mdk-reinit-gen` → `mdk-reinit.json`, `verify-amethyst-reinit`
+
+Group ReInit (`0x8010`, kinds 462/463) needs MDK's engine, not bare OpenMLS, so
+it is its own crate in `reinit/`, pinned to the MDK tag White Noise ships
+(`v0.24.0`) and built against MDK's workspace: its `[patch.crates-io]`, its
+`Cargo.lock` and its `rust-toolchain.toml` are copied in. Bump them together when
+MDK moves. The first build fetches and compiles MDK (about half an hour).
+
+- `mdk-reinit-gen` runs three MDK clients through the conformance simulator's
+  harness: Alice asks for offers, Bob and Carol answer, Alice commits the ReInit,
+  settles it and creates the successor, and both join. It prints the
+  predecessor (group id, epoch, extensions, tree), the kind 462 content, both
+  kind 463 contents, the ReInit proposal (new group id, suite, extensions,
+  origin) and the successor (group id, epoch, extensions, tree, nostr group id).
+  `MdkReInitVectorTest` follows it with our rules.
+- `verify-amethyst-reinit [amethyst-reinit.json]` is the other direction: MDK's
+  codecs re-encode our 462 and 463s byte for byte, OpenMLS validates our offered
+  KeyPackages and both trees, MDK decodes our origin, and every successor
+  member leaf's `MarmotReInitLeafV1` proof verifies as `cgka-engine` checks it.
+  MDK's full Welcome validation is crate-private and needs a member's private
+  keys, so the interop cells cover the join itself.
+
+```
+cd marmot/tools/mdk-vector-gen/reinit
+cargo run --release --bin mdk-reinit-gen > ../../../src/jvmTest/resources/marmot/mdk-reinit.json
+# our side: GroupReInitMdkParityTest.writesOurReInitForMdkToVerify writes marmot/build/amethyst-reinit.json
+cp ../../../build/amethyst-reinit.json . && cargo run --release --bin verify-amethyst-reinit
+```
 
 ## Regenerating
 

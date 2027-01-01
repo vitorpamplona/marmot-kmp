@@ -567,6 +567,18 @@ class KeyPackageRotationManager(
         signer: NostrSigner,
         dTagSlot: String = KeyPackageUtils.PRIMARY_SLOT,
         ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
+    ): KeyPackageBundle = generateCurrentProfileKeyPackage(signer, dTagSlot, ciphersuite, untagged = false)
+
+    /**
+     * [generateCurrentProfileKeyPackage], and with [untagged] its leaf carries none of
+     * [leafComponents] (a device tag): the KeyPackage a new device links with (`device-group.md`
+     * "Joining").
+     */
+    suspend fun generateCurrentProfileKeyPackage(
+        signer: NostrSigner,
+        dTagSlot: String,
+        ciphersuite: MlsCiphersuite,
+        untagged: Boolean,
     ): KeyPackageBundle {
         // `nostr-welcome-wrap-key-v1.md` "Key generation and independence": a fresh random X-Wing
         // keypair for this KeyPackage alone, unrelated to the account key and the MLS keys.
@@ -574,7 +586,7 @@ class KeyPackageRotationManager(
         val pq = pqKeyPair?.invoke()
         val bundle =
             CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey, supportedCiphersuites, pq) { key ->
-                leafComponents?.invoke(key).orEmpty()
+                if (untagged) emptyList() else leafComponents?.invoke(key).orEmpty()
             }
         mutex.withLock {
             installIntoSlotUnlocked(dTagSlot, bundle)
@@ -809,6 +821,19 @@ class KeyPackageRotationManager(
         staleEventIds.forEach { eventIdToSlot.remove(it) }
         pendingRotations.add(dTagSlot)
     }
+
+    /**
+     * The slots whose KeyPackage is due for its periodic refresh at [now] (`foundation/key-packages.md`,
+     * "Refreshing a slot"): [refreshDueAt] passed. Each falls due at its own point between 6 and 7 days
+     * after its `not_before`, so devices that published together spread out (MDK `KEY_PACKAGE_REFRESH_*`).
+     */
+    suspend fun slotsDueForRefresh(now: Long): Set<String> = mutex.withLock { activeBundles.filterValues { refreshDueAt(it) <= now }.keys.toSet() }
+
+    /** When the next active KeyPackage's refresh falls due; null without one. */
+    suspend fun nextRefreshDueAt(): Long? = nextRefreshDueAt(excluding = emptySet())
+
+    /** When the next active KeyPackage outside [excluding]'s refresh falls due; null without one. */
+    suspend fun nextRefreshDueAt(excluding: Set<String>): Long? = mutex.withLock { activeBundles.filterKeys { it !in excluding }.values.minOfOrNull { refreshDueAt(it) } }
 
     /**
      * Delete the private keys of every retained bundle past its bound, and save
@@ -1096,6 +1121,19 @@ class KeyPackageRotationManager(
     suspend fun hasActiveKeyPackages(): Boolean = mutex.withLock { activeBundles.isNotEmpty() }
 
     /**
+     * The LeafNode signature keys of every KeyPackage this device still holds, active or retained
+     * (`features/device-group.md`, "A KeyPackage the device did not make": a KeyPackage whose leaf
+     * signs with one of them is this device's, wherever it was published). Public keys only.
+     */
+    suspend fun heldSignatureKeys(): List<ByteArray> =
+        mutex.withLock {
+            (activeBundles.values + retainedBundles.values).map {
+                it.keyPackage.leafNode.signatureKey
+                    .copyOf()
+            }
+        }
+
+    /**
      * Rotate a consumed slot: generate a new KeyPackage for the same d-tag.
      *
      * @param identity the user's identity bytes
@@ -1157,8 +1195,28 @@ class KeyPackageRotationManager(
         /** KeyPackage lifetime: 30 days */
         const val KEY_PACKAGE_LIFETIME_SECONDS = 30L * 24 * 60 * 60
 
-        /** Proactive rotation after 7 days even if not consumed */
+        /** Proactive rotation after 7 days even if not consumed: the latest a refresh falls due ([refreshDueAt]). */
         const val MAX_KEY_PACKAGE_AGE_SECONDS = 7L * 24 * 60 * 60
+
+        /** The earliest a KeyPackage's periodic refresh falls due after its `not_before` (MDK `KEY_PACKAGE_REFRESH_MIN_SECS`). */
+        const val MIN_KEY_PACKAGE_REFRESH_SECONDS = 6L * 24 * 60 * 60
+
+        /**
+         * When [bundle]'s periodic refresh falls due: its `not_before` plus a point in
+         * [MIN_KEY_PACKAGE_REFRESH_SECONDS]..[MAX_KEY_PACKAGE_AGE_SECONDS] drawn from its KeyPackageRef, so
+         * it is fixed for the KeyPackage across restarts without being stored, and spread across devices.
+         */
+        fun refreshDueAt(bundle: KeyPackageBundle): Long {
+            val ref = bundle.keyPackage.reference()
+            var draw = 0L
+            for (i in 0 until 8) draw = (draw shl 8) or (ref[i].toLong() and 0xff)
+            val span = MAX_KEY_PACKAGE_AGE_SECONDS - MIN_KEY_PACKAGE_REFRESH_SECONDS + 1
+            val offset = MIN_KEY_PACKAGE_REFRESH_SECONDS + (draw ushr 1) % span
+            val notBefore =
+                bundle.keyPackage.leafNode.lifetime
+                    ?.notBefore ?: 0L
+            return notBefore + offset
+        }
 
         /**
          * How many consumed last-resort bundles to keep private keys for.

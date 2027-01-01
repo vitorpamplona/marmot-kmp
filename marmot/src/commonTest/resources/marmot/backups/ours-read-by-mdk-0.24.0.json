@@ -1,0 +1,162 @@
+{
+  "cases": [
+    {
+      "address_matches": true,
+      "name": "v2-two-backups-with-reinit",
+      "read": {
+        "backups": [
+          {
+            "bundles": [
+              {
+                "chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                "number": 0,
+                "plaintext": "{\"v\":1,\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"from\":{\"epoch\":3,\"at\":1700070000,\"id\":\"211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b\"},\"to\":{\"epoch\":3,\"at\":1700070000,\"id\":\"211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b\"},\"events\":[{\"event\":{\"id\":\"211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1700070000,\"kind\":9,\"tags\":[],\"content\":\"the newer book club\"},\"epoch\":3}]}"
+              },
+              {
+                "chat": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+                "number": 1,
+                "plaintext": "{\"v\":1,\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"from\":{\"epoch\":3,\"at\":1700050000,\"id\":\"39e2bc757fd2ebb5bbab68c82b27432c6315c64738533cadcc43526181ce47fa\"},\"to\":{\"epoch\":3,\"at\":1700050003,\"id\":\"5b4f7db71d70ad5c186e37e77077db9474d76b8b044ebcc7091bfbbc32b39dbf\"},\"events\":[{\"event\":{\"id\":\"39e2bc757fd2ebb5bbab68c82b27432c6315c64738533cadcc43526181ce47fa\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1700050000,\"kind\":9,\"tags\":[],\"content\":\"family news\"},\"epoch\":3,\"retention\":2592000},{\"event\":{\"id\":\"c5bccf01fe21e918abb4369a8353cf041dc15efaf59cc343277b59823afd9054\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1700050001,\"kind\":7,\"tags\":[[\"e\",\"39e2bc757fd2ebb5bbab68c82b27432c6315c64738533cadcc43526181ce47fa\"]],\"content\":\"+\"},\"epoch\":3,\"retention\":2592000},{\"event\":{\"id\":\"e72ad524c5fa6a05f4d16622fae897b513a09645dbb388ea6bdc6bee7249448a\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1700050002,\"kind\":4891,\"tags\":[[\"e\",\"39e2bc757fd2ebb5bbab68c82b27432c6315c64738533cadcc43526181ce47fa\"]],\"content\":\"\"},\"epoch\":3,\"grant\":true},{\"event\":{\"id\":\"5b4f7db71d70ad5c186e37e77077db9474d76b8b044ebcc7091bfbbc32b39dbf\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1700050003,\"kind\":9,\"tags\":[],\"content\":\"gone in a minute\"},\"epoch\":3,\"retention\":60}]}"
+              },
+              {
+                "chat": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+                "number": 2,
+                "plaintext": "{\"v\":1,\"chat\":\"7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\",\"from\":{\"epoch\":2,\"at\":1700040000,\"id\":\"66a38ec05403c855489dcb5a5964dcc0a36fb4d19de09dd8faa836ca5de82094\"},\"to\":{\"epoch\":4,\"at\":1700040001,\"id\":\"e9d013e205485da1c5f151e1ce32d9109f055139d1efdc2b497027e9baed1af7\"},\"events\":[{\"event\":{\"id\":\"66a38ec05403c855489dcb5a5964dcc0a36fb4d19de09dd8faa836ca5de82094\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1700040000,\"kind\":9,\"tags\":[],\"content\":\"before the reinit\"},\"epoch\":2},{\"event\":{\"id\":\"e9d013e205485da1c5f151e1ce32d9109f055139d1efdc2b497027e9baed1af7\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1700040001,\"kind\":9,\"tags\":[],\"content\":\"still before\"},\"epoch\":4}]}"
+              },
+              {
+                "chat": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+                "number": 3,
+                "plaintext": "{\"v\":1,\"chat\":\"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\",\"from\":{\"epoch\":0,\"at\":1700060000,\"id\":\"048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446\"},\"to\":{\"epoch\":0,\"at\":1700060000,\"id\":\"048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446\"},\"events\":[{\"event\":{\"id\":\"048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1700060000,\"kind\":9,\"tags\":[],\"content\":\"after the reinit\"},\"epoch\":0}]}"
+              }
+            ],
+            "head": {
+              "server": "https://blossom.example/",
+              "sha256": "0adbad726fd1bc359cfd35193f5a1f2932b2ed967d459afba2e5910f22bc1f2c",
+              "size": 4439
+            },
+            "id": "7836af2bb2df6d63744f42db4e4130f8",
+            "index": "{\"v\":2,\"written_at\":1700086400,\"writer\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"small_state\":{\"sha256\":\"92492eaf44027238d4bb5b6d050b09a5c0458ce82e8c7e0d096ede8326992374\",\"size\":874,\"server\":\"https://blossom.example/\"},\"chats\":[{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"blobs\":[{\"from\":{\"epoch\":3,\"at\":1700070000,\"id\":\"211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b\"},\"to\":{\"epoch\":3,\"at\":1700070000,\"id\":\"211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b\"},\"sha256\":\"2cb7f49f684bd29a667b823978bf104cbde3c0d1be9649c0663a260619ac320d\",\"size\":533,\"server\":\"https://blossom.example/\"}]},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"blobs\":[{\"from\":{\"epoch\":3,\"at\":1700050000,\"id\":\"39e2bc757fd2ebb5bbab68c82b27432c6315c64738533cadcc43526181ce47fa\"},\"to\":{\"epoch\":3,\"at\":1700050003,\"id\":\"5b4f7db71d70ad5c186e37e77077db9474d76b8b044ebcc7091bfbbc32b39dbf\"},\"sha256\":\"f6d46b76ee31e9195d59ee6b53d6b637a611507e8d70372b6dd3a46c73058da9\",\"size\":1435,\"server\":\"https://blossom.example/\"}]},{\"chat\":\"7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\",\"blobs\":[{\"from\":{\"epoch\":2,\"at\":1700040000,\"id\":\"66a38ec05403c855489dcb5a5964dcc0a36fb4d19de09dd8faa836ca5de82094\"},\"to\":{\"epoch\":4,\"at\":1700040001,\"id\":\"e9d013e205485da1c5f151e1ce32d9109f055139d1efdc2b497027e9baed1af7\"},\"sha256\":\"7f512c44406ca228653eac165b9b6b1972476fe5890957fef270296078ed2684\",\"size\":801,\"server\":\"https://blossom.example/\"}]},{\"chat\":\"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\",\"blobs\":[{\"from\":{\"epoch\":0,\"at\":1700060000,\"id\":\"048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446\"},\"to\":{\"epoch\":0,\"at\":1700060000,\"id\":\"048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446\"},\"sha256\":\"735f5fec68588739e3907f20da24212906bea535cd73f600575f75527f7d6b5c\",\"size\":562,\"server\":\"https://blossom.example/\"}]}],\"lineage\":[{\"predecessor\":\"7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\",\"successor\":\"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\",\"old_epoch\":4,\"ciphersuite\":32}]}",
+            "small_state": "{\"v\":1,\"items\":[{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"pin\",\"value\":true,\"version\":3,\"change\":\"01010101010101010101010101010101\"},{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"mute\",\"value\":1800000000,\"version\":1,\"change\":\"02020202020202020202020202020202\"},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"item\":\"archive\",\"value\":true,\"version\":2,\"change\":\"03030303030303030303030303030303\"},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"item\":\"mute\",\"value\":true,\"version\":5,\"change\":\"04040404040404040404040404040404\"},{\"chat\":\"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\",\"item\":\"pin\",\"value\":false,\"version\":1,\"change\":\"05050505050505050505050505050505\"},{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"read\",\"value\":{\"epoch\":1,\"at\":1699990011,\"id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}}]}",
+            "written_at": 1700086400
+          },
+          {
+            "bundles": [
+              {
+                "chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                "number": 0,
+                "plaintext": "{\"v\":1,\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"from\":{\"epoch\":1,\"at\":1699990010,\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\"},\"to\":{\"epoch\":1,\"at\":1699990011,\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\"},\"events\":[{\"event\":{\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1699990010,\"kind\":9,\"tags\":[],\"content\":\"first in the book club\"},\"epoch\":1},{\"event\":{\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1699990011,\"kind\":9,\"tags\":[],\"content\":\"second\"},\"epoch\":1}]}"
+              }
+            ],
+            "head": {
+              "server": "https://blossom.example/",
+              "sha256": "5c1be6ba5e532fee60558bed50350c4743467940f23e3f4d15278a652597cc84",
+              "size": 2515
+            },
+            "id": "a063ee85b7e80b6768886ee0a6063a35",
+            "index": "{\"v\":1,\"written_at\":1700000000,\"writer\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"small_state\":{\"sha256\":\"b04fd7c3dbe91039380d27dada5dfb9ff102029bc1bc88528066b31e6d485f52\",\"size\":874,\"server\":\"https://blossom.example/\"},\"chats\":[{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"blobs\":[{\"from\":{\"epoch\":1,\"at\":1699990010,\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\"},\"to\":{\"epoch\":1,\"at\":1699990011,\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\"},\"sha256\":\"9222b12b124df56faa9e416991345250b2d6512ecf189c0a8ff747fd7b9d5245\",\"size\":768,\"server\":\"https://blossom.example/\"}]}]}",
+            "small_state": "{\"v\":1,\"items\":[{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"pin\",\"value\":true,\"version\":3,\"change\":\"01010101010101010101010101010101\"},{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"mute\",\"value\":1800000000,\"version\":1,\"change\":\"02020202020202020202020202020202\"},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"item\":\"archive\",\"value\":true,\"version\":2,\"change\":\"03030303030303030303030303030303\"},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"item\":\"mute\",\"value\":true,\"version\":5,\"change\":\"04040404040404040404040404040404\"},{\"chat\":\"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\",\"item\":\"pin\",\"value\":false,\"version\":1,\"change\":\"05050505050505050505050505050505\"},{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"item\":\"read\",\"value\":{\"epoch\":1,\"at\":1699990011,\"id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}}]}",
+            "written_at": 1700000000
+          }
+        ],
+        "pointer": "{\"v\":2,\"backups\":[{\"id\":\"7836af2bb2df6d63744f42db4e4130f8\",\"written_at\":1700086400,\"head\":{\"sha256\":\"0adbad726fd1bc359cfd35193f5a1f2932b2ed967d459afba2e5910f22bc1f2c\",\"size\":4439,\"server\":\"https://blossom.example/\"}},{\"id\":\"a063ee85b7e80b6768886ee0a6063a35\",\"written_at\":1700000000,\"head\":{\"sha256\":\"5c1be6ba5e532fee60558bed50350c4743467940f23e3f4d15278a652597cc84\",\"size\":2515,\"server\":\"https://blossom.example/\"}}]}",
+        "restore": [
+          {
+            "backup": "7836af2bb2df6d63744f42db4e4130f8",
+            "events": [
+              "211d3b526023b3016d5cf9d6c45cb7164282cac6b343e55f99229c633836642b"
+            ],
+            "from_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "into_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "lineage": [],
+            "number": 0
+          },
+          {
+            "backup": "7836af2bb2df6d63744f42db4e4130f8",
+            "events": [
+              "66a38ec05403c855489dcb5a5964dcc0a36fb4d19de09dd8faa836ca5de82094",
+              "e9d013e205485da1c5f151e1ce32d9109f055139d1efdc2b497027e9baed1af7"
+            ],
+            "from_chat": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+            "into_chat": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+            "lineage": [
+              {
+                "ciphersuite": 32,
+                "old_epoch": 4,
+                "predecessor": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+                "successor": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d"
+              }
+            ],
+            "number": 2
+          },
+          {
+            "backup": "7836af2bb2df6d63744f42db4e4130f8",
+            "events": [
+              "048ba6061e73cb7aefbe7d1d9868f5daea44d751f9d925ff06ea049684201446"
+            ],
+            "from_chat": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+            "into_chat": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+            "lineage": [],
+            "number": 3
+          },
+          {
+            "backup": "a063ee85b7e80b6768886ee0a6063a35",
+            "events": [
+              "b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa",
+              "d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb"
+            ],
+            "from_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "into_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "lineage": [],
+            "number": 0
+          }
+        ]
+      }
+    },
+    {
+      "address_matches": true,
+      "name": "v1-one-backup",
+      "read": {
+        "backups": [
+          {
+            "bundles": [
+              {
+                "chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                "number": 0,
+                "plaintext": "{\"v\":1,\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"from\":{\"epoch\":1,\"at\":1699990010,\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\"},\"to\":{\"epoch\":1,\"at\":1699990011,\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\"},\"events\":[{\"event\":{\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\",\"pubkey\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":1699990010,\"kind\":9,\"tags\":[],\"content\":\"first in the book club\"},\"epoch\":1},{\"event\":{\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1699990011,\"kind\":9,\"tags\":[],\"content\":\"second\"},\"epoch\":1}]}"
+              },
+              {
+                "chat": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+                "number": 1,
+                "plaintext": "{\"v\":1,\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"from\":{\"epoch\":0,\"at\":1699999000,\"id\":\"cb0edade028b2a2a6cf552e0886d0027534700c2d2551cc6337c082911af5256\"},\"to\":{\"epoch\":0,\"at\":1699999000,\"id\":\"cb0edade028b2a2a6cf552e0886d0027534700c2d2551cc6337c082911af5256\"},\"events\":[{\"event\":{\"id\":\"cb0edade028b2a2a6cf552e0886d0027534700c2d2551cc6337c082911af5256\",\"pubkey\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"created_at\":1699999000,\"kind\":9,\"tags\":[],\"content\":\"under v1 words, briefly\"},\"epoch\":0,\"retention\":120}]}"
+              }
+            ],
+            "head": {
+              "server": "https://blossom.example/",
+              "sha256": "355e866484d1ae162814c5127e278cf5517aafd65349c090dcf5f1cc9e3c2baf",
+              "size": 1427
+            },
+            "id": "37cc3ff7f547e60ba6ac0f965432305f",
+            "index": "{\"v\":1,\"written_at\":1700000000,\"writer\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"chats\":[{\"chat\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"blobs\":[{\"from\":{\"epoch\":1,\"at\":1699990010,\"id\":\"b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa\"},\"to\":{\"epoch\":1,\"at\":1699990011,\"id\":\"d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb\"},\"sha256\":\"714dc7d1c02437fbed111becefea164eb26b6353193cd74ffa3e8ba46315a4f2\",\"size\":768,\"server\":\"https://blossom.example/\"}]},{\"chat\":\"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\",\"blobs\":[{\"from\":{\"epoch\":0,\"at\":1699999000,\"id\":\"cb0edade028b2a2a6cf552e0886d0027534700c2d2551cc6337c082911af5256\"},\"to\":{\"epoch\":0,\"at\":1699999000,\"id\":\"cb0edade028b2a2a6cf552e0886d0027534700c2d2551cc6337c082911af5256\"},\"expires\":1699999120,\"sha256\":\"d82661aaacdb4b784184ceca4cb7ed1508650b40d0d98b44a1a0e4aaeb5700a4\",\"size\":553,\"server\":\"https://blossom.example/\"}]}]}",
+            "small_state": null,
+            "written_at": 1700000000
+          }
+        ],
+        "pointer": "{\"v\":1,\"backups\":[{\"id\":\"37cc3ff7f547e60ba6ac0f965432305f\",\"written_at\":1700000000,\"head\":{\"sha256\":\"355e866484d1ae162814c5127e278cf5517aafd65349c090dcf5f1cc9e3c2baf\",\"size\":1427,\"server\":\"https://blossom.example/\"}}]}",
+        "restore": [
+          {
+            "backup": "37cc3ff7f547e60ba6ac0f965432305f",
+            "events": [
+              "b1e59190eadd36f9791b99c418fe849a8f234854a453dcdcb0ce3299339acefa",
+              "d5b89d0a65982896db5c18f8d3c00a9a83c6b7cf4b9237fadb9c279999d6e5bb"
+            ],
+            "from_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "into_chat": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "lineage": [],
+            "number": 0
+          }
+        ]
+      }
+    }
+  ],
+  "mdk_version": "0.24.0",
+  "now": 1700100000
+}

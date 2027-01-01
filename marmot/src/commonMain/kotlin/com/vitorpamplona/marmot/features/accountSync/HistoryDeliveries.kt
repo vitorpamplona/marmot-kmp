@@ -24,6 +24,7 @@ import com.vitorpamplona.crypto.chacha.ChaCha20Poly1305
 import com.vitorpamplona.crypto.curve25519.X25519KeyPair
 import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaV2
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
@@ -263,10 +264,46 @@ object HistoryBundles {
         chat: HexKey,
         events: List<HistoryEvent>,
         maxBytes: Int = INLINE_MAX_PLAINTEXT,
-    ): List<String> {
+    ): List<String> = splitBundles(chat, events, maxBytes).map { it.plaintext }
+
+    /** One bundle [split] built: its plaintext, its stretch and the events it carries. */
+    class Built(
+        val plaintext: String,
+        val from: HistoryPosition,
+        val to: HistoryPosition,
+        val events: List<HistoryEvent>,
+    )
+
+    /** [split], keeping each bundle's stretch and events (a backup's index lists them). */
+    fun splitBundles(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): List<Built> = splitStretches(chat, events, maxBytes).map { Built(it.plaintext(), it.from, it.to, it.events) }
+
+    /** One bundle [splitStretches] found, not yet encoded: its stretch and the events it carries. */
+    class Stretch(
+        val chat: HexKey,
+        val from: HistoryPosition,
+        val to: HistoryPosition,
+        val events: List<HistoryEvent>,
+    ) {
+        /** The bundle's plaintext, built on each call. */
+        fun plaintext(): String = encode(chat, from, to, events)
+    }
+
+    /**
+     * The bundles [splitBundles] builds, without their plaintext: a writer that keeps only some of
+     * them (a backup's newest) encodes just those, one at a time, instead of the whole history at once.
+     */
+    fun splitStretches(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): List<Stretch> {
         val sorted = events.filter { it.epoch <= MAX_NUMBER && it.event.createdAt in 0..MAX_NUMBER && (it.retention ?: 0) in 0..MAX_NUMBER }.sortedBy { it.position }
         val items = sorted.map { itemJson(it).toString().encodeToByteArray().size }
-        val out = ArrayList<String>()
+        val out = ArrayList<Stretch>()
         var current = ArrayList<HistoryEvent>()
         var currentBytes = 0
         var start: HistoryPosition? = null
@@ -287,7 +324,7 @@ object HistoryBundles {
         fun flush() {
             if (current.isEmpty()) return
             val from = start ?: current.first().position
-            out.add(encode(chat, from, current.last().position, current))
+            out.add(Stretch(chat, from, current.last().position, current))
             start = current.last().position
             current = ArrayList()
             currentBytes = 0
@@ -302,6 +339,23 @@ object HistoryBundles {
         flush()
         return out
     }
+
+    /**
+     * Whether [split] at [maxBytes] would leave out an event of [events] for its size alone: one too
+     * large for any bundle of that bound. An inline history then goes through Blossom instead, whose
+     * bundles are larger (MDK D77, "or with an event too large for one").
+     */
+    fun leftOut(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): Boolean =
+        events.any { e ->
+            e.epoch <= MAX_NUMBER &&
+                e.event.createdAt in 0..MAX_NUMBER &&
+                (e.retention ?: 0) in 0..MAX_NUMBER &&
+                encode(chat, e.position, e.position, listOf(e)).encodeToByteArray().size > maxBytes
+        }
 
     /** The parsed content of a bundle that passed the whole-bundle checks; [events] passed their own. */
     class Parsed(
@@ -399,7 +453,7 @@ object HistoryBundles {
     }
 
     /** Whether any object in [text] repeats a member name (the parser would keep only one). */
-    private fun hasDuplicateMembers(text: String): Boolean {
+    internal fun hasDuplicateMembers(text: String): Boolean {
         val stack = ArrayList<MutableSet<String>?>()
         var i = 0
         var expectKey = false
@@ -465,6 +519,12 @@ object HistoryBundles {
         return key to ChaCha20Poly1305.encrypt(plaintext, AAD, NONCE, key)
     }
 
+    /** The bundle's ciphertext under [key] (a backup's blob key `n` in place of a fresh one). */
+    fun encryptWith(
+        plaintext: ByteArray,
+        key: ByteArray,
+    ): ByteArray = ChaCha20Poly1305.encrypt(plaintext, AAD, NONCE, key)
+
     fun decrypt(
         ciphertext: ByteArray,
         key: ByteArray,
@@ -518,20 +578,27 @@ class HistoryDelivery(
                 """^\{"v":1,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","chat":"((?:[0-9a-f]{2}){1,256})","sealed":"($B64)",(?:"bundle":"($B64)"|"blossom":\[("[^"\\]+"(?:,"[^"\\]+"){0,3})\])\}$""",
             )
 
-        /** A normalized `http(s)` base URL with a host and no userinfo, query or fragment. */
-        fun isServerUrl(url: String): Boolean {
-            val bytes = url.encodeToByteArray().size
-            if (bytes !in 1..2048) return false
-            val rest =
-                when {
-                    url.startsWith("https://") -> url.removePrefix("https://")
-                    url.startsWith("http://") -> url.removePrefix("http://")
-                    else -> return false
-                }
-            val host = rest.substringBefore('/')
-            if (host.isEmpty() || '@' in host || '?' in url || '#' in url) return false
-            return host == host.lowercase() && url.none { it.isWhitespace() || it == '\\' }
-        }
+        /**
+         * [url] as a delivery names it: the WHATWG serialization of an `http(s)` Blossom base URL with
+         * a host and no userinfo, query or fragment (MDK `validate_and_normalize_blob_endpoint_url_v2`,
+         * the same as a `blossom-v1` endpoint's, [EncryptedMediaPolicyV2.normalizeBaseUrl]), so
+         * `https://blossom.example` becomes `https://blossom.example/`. Null when it has none.
+         */
+        fun normalizeServer(url: String): String? =
+            try {
+                EncryptedMediaPolicyV2.normalizeBaseUrl(url.trim())
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+
+        /**
+         * Whether a delivery may name [url]: it is already in its [normalizeServer] form (MDK
+         * `blossom_server_is_valid`, which refuses a delivery naming `https://blossom.example`).
+         */
+        fun isServerUrl(url: String): Boolean = normalizeServer(url) == url
+
+        /** The servers an upload went to, as a delivery names them: normalized, once each, at most [MAX_SERVERS]. */
+        fun serversToName(servers: List<String>): List<String> = servers.mapNotNull(::normalizeServer).distinct().take(MAX_SERVERS)
 
         private fun canonicalBase64(s: String): ByteArray? = runCatching { Base64.decode(s) }.getOrNull()?.takeIf { Base64.encode(it) == s }
 
@@ -544,7 +611,8 @@ class HistoryDelivery(
                 if (bundle.isNotEmpty()) {
                     HistoryDelivery(from, to, chat, sealedBytes, canonicalBase64(bundle) ?: return null, null)
                 } else {
-                    HistoryDelivery(from, to, chat, sealedBytes, null, blossom.split(",").map { it.removeSurrounding("\"") })
+                    // Read in either form: an older sender named a server as typed (`https://blossom.example`).
+                    HistoryDelivery(from, to, chat, sealedBytes, null, blossom.split(",").map { normalizeServer(it.removeSurrounding("\"")) ?: return null })
                 }
             }.getOrNull()
         }

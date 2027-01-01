@@ -213,6 +213,8 @@ class DeviceGroupWorkTest {
         c: Device,
     ): List<OutboundGroupEvent> {
         a.ingest(b.groups.topUpSiblings(now))
+        // A's invitation decisions reach B before the Add (mdk#3556).
+        a.groups.ackOutbox(a.groups.broadcastDue(now, start = true).map { it.signedEvent.id })
         val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
         c.manager.ingest(add.result.event!!.signedEvent)
         return add.deviceGroupEvents
@@ -523,6 +525,21 @@ class DeviceGroupWorkTest {
     }
 
     @Test
+    fun aWorkRecordWithABlobFetchBackingOffUsesVersionThree() {
+        val plain = DeviceGroupWork(owed = listOf(DeviceGroupWork.OwedHistory("01".repeat(32), "02".repeat(32), 7)))
+        val fetching = plain.withBlobFetches(listOf(DeviceGroupWork.BlobFetch("cc".repeat(32), 2, 0x1122334455L)))
+        val v3 = fetching.encode()
+        // Version 3, frozen: version 1's fields, version 2's (no requests, no flags), then the fetches.
+        assertEquals(
+            "03" + plain.encode().toHexKey().drop(2) + "00" + "00" + "2a" + "cc".repeat(32) + "0002" + "0000001122334455",
+            v3.toHexKey(),
+        )
+        assertEquals(fetching, DeviceGroupWork.decode(v3))
+        assertEquals(fetching.blobFetches, fetching.copy(owed = emptyList()).withDeferredOutbox(rewindBroadcastPending = true).blobFetches, "copies keep the fetches")
+        assertEquals(DeviceGroupWork.VERSION, plain.encode()[0].toInt(), "no fetch backing off: still version 1")
+    }
+
+    @Test
     fun aTrustRecordWithoutAMoveIsStillVersionOne() {
         val plain = DeviceGroupTrust("aa".repeat(32), trustedGroupId = "bb".repeat(16), trustedNostrGroupId = "cc".repeat(32))
         val v1 = plain.encode()
@@ -586,6 +603,46 @@ class DeviceGroupWorkTest {
             assertEquals(0, b.groups.keptHistoryCount())
             assertTrue(fetched.all { it.startsWith("http://127.0.0.1:1/") && it.length == "http://127.0.0.1:1/".length + 64 })
             assertEquals(long.sorted(), texts(b, chat), "the whole history arrived, past what inline deliveries hold")
+        }
+
+    @Test
+    fun aFailedBlossomFetchKeepsItsBackoffAcrossARestart() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "d7".repeat(32)
+            chatWithC(a, c, chat, (0 until 260).map { "message $it " + "x".repeat(900) })
+            link(a, b)
+            val welcomes = addSibling(a, b, c)
+            val blobs = HashMap<String, ByteArray>()
+            a.groups.historyBlobUploader = { ciphertext ->
+                blobs[HistoryDelivery.hash(ciphertext).toHexKey()] = ciphertext
+                listOf("http://127.0.0.1:1/")
+            }
+            val deliveries = a.groups.historyDeliveries(now)
+            b.ingest(welcomes)
+            b.ingest(deliveries)
+            var fetches = 0
+            b.groups.historyBlobFetcher = { _, _ ->
+                fetches++
+                null
+            }
+            b.groups.importKeptHistory(now)
+            val failed = fetches
+            assertTrue(failed > 0)
+            // MDK keeps a parked delivery's fetch_due_at and fetch_attempts: a restart waits them out too.
+            val restarted = b.restarted()
+            restarted.groups.historyBlobFetcher = { url, max ->
+                fetches++
+                blobs[url.substringAfterLast('/')]?.takeIf { it.size <= max }
+            }
+            restarted.groups.importKeptHistory(now + 1)
+            assertEquals(failed, fetches, "no fetch before the backoff is over")
+            assertEquals(deliveries.size, restarted.groups.keptHistoryCount())
+            restarted.groups.importKeptHistory(now + MarmotDeviceGroupManager.blobRetryDelay(1))
+            assertEquals(0, restarted.groups.keptHistoryCount(), "fetched and imported once it is")
         }
 
     // ---- 7: attachment keys and moderation grants ------------------------------------------------

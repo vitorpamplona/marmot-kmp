@@ -84,4 +84,36 @@ class AccountSyncTest {
                 .copy(generations = mapOf("01" to "00".repeat(32)), lastBroadcast = 5)
         assertEquals(state, AccountSyncState.decode(state.encode()))
     }
+
+    @Test
+    fun versionOneRecordsStillReadAndKnowNothingOfTheLastBroadcast() {
+        // uint8 version = 1; items<0>; generations<0>; last_broadcast = 5; last_request_answered = 7
+        val v1 = "01" + "00" + "00" + "0000000000000005" + "0000000000000007"
+        val state = AccountSyncState.decode(v1.hexToByteArray())
+        assertEquals(AccountSyncState(lastBroadcast = 5, lastRequestAnswered = 7), state)
+    }
+
+    @Test
+    fun versionTwoLayoutIsFrozen() {
+        val state =
+            AccountSyncState(
+                lastBroadcast = 5,
+                lastRequestAnswered = 7,
+                broadcastTip = 3,
+                broadcastFor = mapOf("aa".repeat(32) to 10L),
+                broadcastReached = emptyMap(),
+                broadcastInFlight = setOf("bb".repeat(32)),
+                broadcastAnswerOwed = true,
+            )
+        val frozen =
+            "02" + "00" + "00" + "0000000000000005" + "0000000000000007" +
+                // flags: answer owed | tip | made_for | reached
+                "1d" + "0000000000000003" +
+                "28" + "aa".repeat(32) + "000000000000000a" +
+                "00" +
+                "20" + "bb".repeat(32)
+        assertEquals(frozen, state.encode().toHexKey())
+        assertEquals(state, AccountSyncState.decode(frozen.hexToByteArray()))
+        assertEquals(AccountSyncState(), AccountSyncState.decode(AccountSyncState().encode()))
+    }
 }

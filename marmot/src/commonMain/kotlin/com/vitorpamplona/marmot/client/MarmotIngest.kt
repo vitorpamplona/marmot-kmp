@@ -25,6 +25,8 @@ import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRetirement
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.marmot.features.groupReInit.MarmotGroupReInit
+import com.vitorpamplona.marmot.features.groupReInit.MarmotReInitKinds
 import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
@@ -144,7 +146,18 @@ private suspend fun MarmotManager.ingestGiftWrap(wrap: GiftWrapEvent): MarmotIng
     if (isTerminallyIngested(wrap.id)) return MarmotIngestResult.Ignored("already ingested")
     val result = ingestGiftWrapUncached(wrap)
     if (result.isTerminalForWelcome()) markTerminallyIngested(wrap.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
+}
+
+/**
+ * A Welcome naming a KeyPackage this device never held (a kind 444 `e` or `i` tag, or a kind 442 no
+ * local wrap key opens) is a delivery to another device of this account: MDK (`sync.rs`
+ * `ingest_delivery`, mdk#2628) takes it as a reason to look for a new sign-in. Reported once per
+ * delivery, since a terminal delivery is never ingested again.
+ */
+private fun MarmotManager.noteIfNotAddressedToThisDevice(result: MarmotIngestResult) {
+    if (result is MarmotIngestResult.Failure && result.message.contains("No matching KeyPackageBundle")) welcomeNotAddressedToThisDevice()
 }
 
 /**
@@ -166,6 +179,7 @@ suspend fun MarmotManager.ingestWelcome(welcome: WelcomeEvent): MarmotIngestResu
             MarmotIngestResult.Failure("welcome failed: ${e.message}", e)
         }
     if (result.isTerminalForWelcome()) markTerminallyIngested(welcome.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
 }
 
@@ -225,6 +239,9 @@ private suspend fun MarmotManager.ingestGiftWrapUncached(wrap: GiftWrapEvent): M
 
 @OptIn(ExperimentalEncodingApi::class)
 private suspend fun MarmotManager.joinFromWelcome(welcome: WelcomeEvent): MarmotIngestResult {
+    // `features/group-reinit.md`: a kind 444 naming an unpublished ReInit offer by its `i` tag joins
+    // the successor of the group that offer was made in, never as an ordinary invitation.
+    reInit.tryJoin(welcome)?.let { return it }
     // A Welcome for the KeyPackage a confirmed link reserved joins only as that link's
     // (`device-group.md` "Joining"); any other is refused and leaves the KeyPackage for the real one.
     deviceGroups?.let { dg ->
@@ -254,10 +271,13 @@ suspend fun MarmotManager.ingestPqWelcome(rumor: Event): MarmotIngestResult {
             MarmotIngestResult.Failure("welcome failed: ${e.message}", e)
         }
     if (result.isTerminalForWelcome()) markTerminallyIngested(rumor.id)
+    noteIfNotAddressedToThisDevice(result)
     return result
 }
 
 private suspend fun MarmotManager.joinFromPqWelcome(rumor: Event): MarmotIngestResult {
+    // A kind 442 one of this device's ReInit offers' wrap keys opens (`delivery_kind = 2`).
+    reInit.tryJoinPq(rumor)?.let { return it }
     // As for kind 444: a Welcome for the KeyPackage a confirmed link reserved joins only as that link's.
     deviceGroups?.let { dg ->
         val opened = openPqWelcome(rumor)
@@ -290,6 +310,12 @@ private suspend fun MarmotManager.afterJoin(
             // baseline instead, and the change it made is never shown.
             recordRetentionForCurrentEpoch(result.nostrGroupId)
             syncGroupSystemRows(result.nostrGroupId)
+            // Another account's Welcome is an invitation the user answers. One this account wrote
+            // itself (another of its installs added this one outside a device group) is a chat it
+            // already holds, which MDK does not present as an invitation either.
+            // The author is the GroupInfo signer's account: a kind 442 rumor's own author is ephemeral.
+            val author = result.welcomeAuthor ?: rumor.pubKey.takeIf { rumor.kind != MarmotPqWelcomeV1.KIND }
+            if (author != signer.pubKey) noteInvitation(result.nostrGroupId, inviter = author, welcomeId = rumor.id, forwardedConfirmed = false)
             MarmotIngestResult.JoinedGroup(
                 nostrGroupId = result.nostrGroupId,
                 needsKeyPackageRotation = result.needsKeyPackageRotation,
@@ -315,6 +341,13 @@ private suspend fun MarmotManager.ingestGroupEvent(ge: GroupEvent): MarmotIngest
     // An application message this device sent: its echo can never decrypt here (see buildGroupMessage).
     // (Before 3.4 own echoes were kept with the terminal ingest markers; those still count.)
     if (isOwnEcho(ge.id) || isTerminallyIngested(ge.id)) return MarmotIngestResult.Ignored("own message")
+    // `features/group-reinit.md`: a predecessor whose ReInit settled takes no more traffic, its
+    // frozen-epoch messages and later Commits alike (MDK drops them as `Ignored{UnknownGroup}`).
+    val target = ge.groupId()
+    if (target != null && reInit.isRetired(target)) {
+        markTerminallyIngested(ge.id)
+        return MarmotIngestResult.Ignored(MarmotGroupReInit.RETIRED)
+    }
     val result = ingestGroupEventUnrefreshed(ge)
     // A device-group Commit, applied directly or by a convergence pass, may change the roster.
     deviceGroups?.refresh()
@@ -335,6 +368,11 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
                 // never stored or surfaced as a message (`device-group.md` "Keeping it out of sight").
                 deviceGroups.onAppEvent(result.groupId, result.innerEventJson, result.senderLeafIndex, result.epoch)
                 MarmotIngestResult.Ignored("device-group traffic")
+            } else if (result.innerEvent?.kind?.let(MarmotReInitKinds::isReInitKind) == true) {
+                // `features/group-reinit.md`: kinds 462 and 463 drive the upgrade and are never
+                // stored or surfaced as messages.
+                result.innerEvent?.let { reInit.onAppEvent(result.groupId, it, result.senderLeafIndex) }
+                MarmotIngestResult.Ignored("reinit traffic")
             } else if (isRetiredStreamStart(result.innerEvent)) {
                 MarmotIngestResult.Ignored("retired agent text stream start")
             } else if (isDeviceGroupTraffic(result.innerEvent)) {
@@ -359,11 +397,16 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // render time means the rows land in the same log as the messages
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
+            noteGroupStateInput(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
+            if (result.selfRemovedLeaves.isNotEmpty()) deviceGroups?.onSelfRemoved(result.groupId, result.selfRemovedLeaves)
+            // A ReInit Welcome that arrived before this commit froze the group can join now.
+            reInit.onCommitApplied(result.groupId, result.committer)
             MarmotIngestResult.Commit(result)
         }
 
         is GroupEventResult.ProposalStaged -> {
+            noteGroupStateInput(result.groupId)
             MarmotIngestResult.ProposalStaged(result.groupId, result.senderLeafIndex)
         }
 

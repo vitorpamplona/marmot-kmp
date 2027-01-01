@@ -436,6 +436,7 @@ class MarmotConvergenceEngine(
                 trim(ctx)
                 pruneDeferredLosers(ctx)
                 admitDisbandForSelection(groupId, ctx)
+                admitReInitForSelection(groupId, ctx)
                 windowSnapshot(groupId, ctx)
             }
         writeWindow(write)
@@ -472,6 +473,24 @@ class MarmotConvergenceEngine(
         if (groupManager.getGroup(groupId)?.currentGroupState()?.isDisbanded != true) return
         val pass = ctx.pass ?: openPass(groupId, ctx, forkDetected = false)
         pass.markDisbandCandidateAdmitted()
+        ctx.lifecycle = pass.lifecycleWhileRunning(ctx.lifecycle)
+    }
+
+    /**
+     * A ReInit Commit reached canonical state (`protocol-core/reinit.md`): open a pass and wait for
+     * selection before the predecessor counts as reinitialized, as MDK does (its confirm schedules a
+     * convergence pass; settlement runs `detect_fork`, then `Reinitialized`). A competing Commit from
+     * the same epoch that arrives inside the window is compared with the ReInit on its merits; with
+     * none, the pass settles on quiescence and the group is `Stable` and frozen.
+     */
+    private fun admitReInitForSelection(
+        groupId: HexKey,
+        ctx: GroupContext,
+    ) {
+        if (ctx.lifecycle == GroupLifecycleState.DISBANDED) return
+        if (groupManager.getGroup(groupId)?.reInitPending == null) return
+        val pass = ctx.pass ?: openPass(groupId, ctx, forkDetected = false)
+        pass.markReInitCandidateAdmitted()
         ctx.lifecycle = pass.lifecycleWhileRunning(ctx.lifecycle)
     }
 
@@ -1010,6 +1029,50 @@ class MarmotConvergenceEngine(
      * this is how a caller learns how it was decided.
      */
     suspend fun lastContestedResolution(groupId: HexKey): ConvergenceResolution? = mutex.withLock { contexts[groupId]?.lastContested }
+
+    /**
+     * Collapse [groupId]'s retained window to its current state, in memory and in the store, for
+     * a group that no longer selects branches: a predecessor a ReInit retired and erased. The older
+     * snapshots, the candidate states and our own results each hold the private state of an epoch,
+     * resumption PSKs included, so once [MlsGroupManager.wipeResumptionPsks] wiped them from the
+     * group they must go from here too. The settled losers stay: they are ids, and keep a
+     * redelivered Commit from reopening a pass.
+     *
+     * Idempotent: a window already down to one wiped state is not written again, so a sweep can
+     * call it on every erased group. Returns false when [groupManager] does not hold the group.
+     */
+    suspend fun collapseWindow(groupId: HexKey): Boolean {
+        val write =
+            mutex.withLock {
+                val state = groupManager.snapshot(groupId) ?: return false
+                val ctx = contexts.getOrPut(groupId) { GroupContext() }
+                if (ctx.retained.isEmpty()) restoreWindow(groupId, ctx, state)
+                val collapsed =
+                    ctx.retained.size == 1 &&
+                        ctx.retained
+                            .single()
+                            .epochSecrets.resumptionPsk
+                            .isEmpty() &&
+                        sameState(ctx.retained.single(), state) &&
+                        ctx.canonicalCommits.isEmpty() &&
+                        ctx.candidateStates.isEmpty() &&
+                        ctx.deferredLosers.isEmpty() &&
+                        ctx.divergent.isEmpty() &&
+                        ctx.ownResults.isEmpty()
+                if (collapsed) return true
+                ctx.retained.clear()
+                ctx.retained.addLast(state)
+                ctx.canonicalCommits.clear()
+                ctx.candidateStates.clear()
+                ctx.deferredLosers.clear()
+                ctx.divergent.clear()
+                ctx.ownResults.clear()
+                ctx.witnesses.clear()
+                windowSnapshot(groupId, ctx)
+            }
+        writeWindow(write)
+        return true
+    }
 
     /** Forget everything about [groupId] — used when leaving or deleting a group. */
     suspend fun forget(groupId: HexKey) =

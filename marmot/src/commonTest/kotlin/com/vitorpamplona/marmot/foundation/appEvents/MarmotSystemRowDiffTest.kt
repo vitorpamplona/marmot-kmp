@@ -236,4 +236,20 @@ class MarmotSystemRowDiffTest {
         assertNull(legacy.description)
         assertNull(legacy.retentionSeconds)
     }
+
+    @Test
+    fun `a ReInit row carries MDK's group_reinitialized keys`() {
+        val newGroupId = "44".repeat(16)
+        val row = MarmotSystemEvent(MarmotSystemType.GROUP_REINITIALIZED, actor = bob, newGroupId = newGroupId, newCiphersuite = 0x0020)
+        assertEquals(
+            "{\"v\":1,\"system_type\":\"group_reinitialized\",\"text\":\"Group reinitialized\"," +
+                "\"data\":{\"actor\":\"$bob\",\"new_group_id\":\"$newGroupId\",\"new_ciphersuite\":32}}",
+            row.toContentJson(),
+        )
+        val decoded = assertNotNull(MarmotSystemEvent.fromAppEvent(MarmotAppEvent.decode(row.toAppEvent(alice, 10).toJson())))
+        assertEquals(MarmotSystemType.GROUP_REINITIALIZED, decoded.systemType)
+        assertEquals(newGroupId, decoded.newGroupId)
+        assertEquals(0x0020, decoded.newCiphersuite)
+        assertEquals(bob, decoded.actor)
+    }
 }

@@ -31,6 +31,8 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
+import com.vitorpamplona.marmot.groups.leavesGoneFrom
+import com.vitorpamplona.marmot.groups.selfRemoveLeaves
 import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
@@ -50,6 +52,7 @@ import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.Welcome
+import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -59,6 +62,7 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.verifyId
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -107,6 +111,8 @@ sealed class GroupEventResult {
          * reached us by a path that did not read it (a convergence replay).
          */
         val committer: HexKey? = null,
+        /** The leaves of [departedBySelfRemove], as the tree held them before the merge. */
+        val selfRemovedLeaves: List<LeafNode> = emptyList(),
     ) : GroupEventResult()
 
     /**
@@ -214,6 +220,8 @@ sealed class WelcomeResult {
     data class Joined(
         val nostrGroupId: HexKey,
         val needsKeyPackageRotation: Boolean,
+        /** The account whose leaf signed the Welcome's GroupInfo: who invited this one. Null when unknown. */
+        val welcomeAuthor: HexKey? = null,
     ) : WelcomeResult()
 
     /**
@@ -703,11 +711,14 @@ class MarmotInboundProcessor(
         // Join the group and seed convergence under welcomeResetLock so a concurrent
         // resetGroup reload cannot overwrite or race the newly joined state before
         // trackGroup finishes. nostrGroupId is derived from NostrGroupData inside
-        // processWelcome, so the per-group lock is only known once join succeeds.
+        // processWelcome (the h-tag hint, if any, is validated there, and a Welcome for a
+        // group we are still a live member of is refused after decoding, whatever its
+        // tags said), so the per-group lock is only known once join succeeds.
         return welcomeResetLock.withLock {
+            var welcomeAuthor: HexKey? = null
             val nostrGroupId =
                 try {
-                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission) { welcomeAuthor = it }.second
                 } catch (e: PeerPqKeyUnconfirmedException) {
                     val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
                     Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
@@ -731,11 +742,12 @@ class MarmotInboundProcessor(
             WelcomeResult.Joined(
                 nostrGroupId = nostrGroupId,
                 needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+                welcomeAuthor = welcomeAuthor,
             )
         }
     }
 
-    private sealed class ReferencedTree {
+    internal sealed class ReferencedTree {
         object Inline : ReferencedTree()
 
         class Fetched(
@@ -753,10 +765,12 @@ class MarmotInboundProcessor(
      * GroupInfo carries no tree and holds only this KeyPackage's secrets, then bytes of the declared size
      * and hash that decrypt under the `tree_key` a non-consuming inspection derives.
      */
-    private suspend fun referencedRatchetTree(
+    internal suspend fun referencedRatchetTree(
         reference: RatchetTreeReference?,
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+        /** A ReInit Welcome's predecessor, whose resumption PSK it folds in. */
+        predecessor: MlsGroup? = null,
     ): ReferencedTree {
         if (reference == null) return ReferencedTree.Inline
         if (TimeUtils.now().toULong() > reference.availableUntil + RatchetTreeSendPolicy.CLOCK_SKEW_SECS.toULong()) {
@@ -764,7 +778,7 @@ class MarmotInboundProcessor(
         }
         val inspected =
             try {
-                WelcomeInspection.inspect(welcomeBytes, bundle)
+                WelcomeInspection.inspect(welcomeBytes, bundle, predecessor)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 return ReferencedTree.Refused("the Welcome does not open for its ratchet tree: ${e.message}")
@@ -799,15 +813,46 @@ class MarmotInboundProcessor(
     suspend fun joinWithBundle(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+    ): WelcomeResult = joinWithBundle(welcomeBytes, bundle, null)
+
+    /** [joinWithBundle] taking the tree from [reference] when the Welcome's tree went by reference. */
+    suspend fun joinWithBundle(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        reference: RatchetTreeReference?,
+    ): WelcomeResult {
+        val tree =
+            try {
+                referencedRatchetTree(reference, welcomeBytes, bundle)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                return WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+            }
+        return joinWithBundle(welcomeBytes, bundle, tree)
+    }
+
+    /** [joinWithBundle] with the out-of-band tree already fetched ([referencedRatchetTree]). */
+    internal suspend fun joinWithBundle(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        tree: ReferencedTree,
     ): WelcomeResult =
         welcomeResetLock.withLock {
             try {
-                val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
+                val ratchetTree =
+                    when (tree) {
+                        is ReferencedTree.Inline -> null
+                        is ReferencedTree.Fetched -> tree.bytes
+                        is ReferencedTree.Refused -> return@withLock WelcomeResult.Error(tree.reason)
+                    }
+                val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null, ratchetTree)
                 trackGroup(nostrGroupId)
                 WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
             } catch (e: MarmotAlreadyMemberException) {
                 WelcomeResult.AlreadyJoined(e.nostrGroupId)
             } catch (e: Exception) {
+                // A cancelled tree fetch is no failed Welcome: the caller would drop the Welcome for good.
+                if (e is CancellationException) throw e
                 Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
                 WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
             }
@@ -823,7 +868,7 @@ class MarmotInboundProcessor(
      * ours — the caller then falls back to the Nostr "e" tag hint, and reports
      * the failure if that misses too.
      */
-    private suspend fun findBundleForWelcome(welcomeBytes: ByteArray): KeyPackageBundle? {
+    internal suspend fun findBundleForWelcome(welcomeBytes: ByteArray): KeyPackageBundle? {
         val welcome =
             try {
                 val mlsMessage = MlsMessage.decodeTls(TlsReader(welcomeBytes))
@@ -897,6 +942,13 @@ class MarmotInboundProcessor(
     suspend fun trackGroup(groupId: HexKey) {
         withIngestLock(groupId) { convergence.trackGroup(groupId) }
     }
+
+    /**
+     * Collapse [groupId]'s convergence window to its current state and persist it
+     * ([MarmotConvergenceEngine.collapseWindow]): for an erased ReInit predecessor, whose older
+     * snapshots still carry the resumption PSKs its MLS state no longer holds.
+     */
+    suspend fun collapseConvergenceWindow(groupId: HexKey): Boolean = withIngestLock(groupId) { convergence.collapseWindow(groupId) }
 
     /**
      * Runs [block] under [groupId]'s per-group ingest lock.
@@ -1385,7 +1437,9 @@ class MarmotInboundProcessor(
 
                         else -> {
                             // Read before the Commit merges: the pool is empty after.
-                            val leavers = groupManager.snapshot(groupId)?.let(::selfRemoveSenders).orEmpty()
+                            val pooled = groupManager.snapshot(groupId)
+                            val leavers = pooled?.let(::selfRemoveSenders).orEmpty()
+                            val leavingLeaves = pooled?.let(::selfRemoveLeaves).orEmpty()
                             val attributed = groupManager.decryptAndAttribute(groupId, mlsBytes)
                             val decrypted = attributed.message
                             if (decrypted.contentType == ContentType.COMMIT) {
@@ -1394,6 +1448,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     leavers,
                                     committer = attributed.senderIdentityHex,
+                                    selfRemovedLeaves = leavesGoneFrom(leavingLeaves) { groupManager.snapshot(groupId) },
                                 )
                             } else {
                                 GroupEventResult.Error(
@@ -1493,6 +1548,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     preState?.let(::selfRemoveSenders).orEmpty(),
                                     committer = committer,
+                                    selfRemovedLeaves = leavesGoneFrom(preState?.let(::selfRemoveLeaves).orEmpty()) { groupManager.snapshot(groupId) },
                                 )
                             }
                         }

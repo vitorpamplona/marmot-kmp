@@ -23,6 +23,9 @@ kotlin {
     jvm {
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_21)
+            // Built on JDK 25 for users on JDK 21: compile against JDK 21's API too (javac's
+            // --release), so a call to an API from a newer JDK fails here, not on their JVM.
+            freeCompilerArgs.add("-Xjdk-release=21")
         }
     }
 
@@ -73,9 +76,14 @@ kotlin {
     // (browser tests fetch them from Karma, karma.config.d/resources.js).
     val resourcesRoot = project.file("src/commonTest/resources").absolutePath
 
+    // `-PbackupVectorsOut=<file>` has OursBackupVectorWriter write marmot-kmp's backups for MDK to read
+    // (marmot/tools/mdk-vector-gen/backup/gen.sh).
+    val backupVectorsOut = providers.gradleProperty("backupVectorsOut").orNull
+
     tasks.withType<Test>().configureEach {
         maxHeapSize = "4g"
         environment("TEST_RESOURCES_ROOT", resourcesRoot)
+        backupVectorsOut?.let { systemProperty("marmot.backupVectorsOut", it) }
     }
 
     tasks.withType<KotlinNativeTest>().configureEach {
