@@ -2843,16 +2843,47 @@ class MarmotDeviceGroupManager internal constructor(
         return s.held("$mlsId/invite/$gen") != null
     }
 
-    /** When the next paced linked-device chat Add may go ([pacedAddNewDeviceToChats]); null with none owed. */
+    /** When the next paced linked-device chat Add may go, whoever it is for: the cooldown after the last one ([pacedAddNewDeviceToChats]). */
     @Volatile
-    private var linkedAddAt: Long? = null
+    private var linkedAddCooldownUntil: Long = 0
+
+    /**
+     * Per new device [pacedAddNewDeviceToChats] last found Adds owed to: when its next one may go, and
+     * when its week of Adds ends. A device found owed nothing, or gone, has no entry. Replaced whole,
+     * so [nextLinkedChatAddAt] reads it without a lock.
+     */
+    @Volatile
+    private var linkedAddsOwed: Map<HexKey, Pair<Long, Long>> = emptyMap()
+
+    private fun setLinkedAddOwed(
+        slot: HexKey,
+        owed: Pair<Long, Long>?,
+    ) {
+        linkedAddsOwed = if (owed == null) linkedAddsOwed - slot else linkedAddsOwed + (slot to owed)
+    }
 
     /** (chat, slot) pairs whose linked-device Add failed, to the time they may be tried again. */
     private val linkedAddBackoff = HashMap<Pair<HexKey, HexKey>, Long>()
     private val linkedAddLock = Mutex()
 
-    /** When [pacedAddNewDeviceToChats] may add again after its cooldown; null when it found none owed last time. */
-    fun nextLinkedChatAddAt(): Long? = linkedAddAt
+    /**
+     * When [pacedAddNewDeviceToChats] may add again after its cooldown; null when it found none owed
+     * last time. A device whose approval is no longer made, whose entry is gone, not `active` or has
+     * "add to all my chats" off, or whose week ran out counts for nothing, even when no pass ran for
+     * it since, so a front end never waits on a time nothing will act on.
+     */
+    fun nextLinkedChatAddAt(): Long? {
+        val owed = linkedAddsOwed
+        if (owed.isEmpty()) return null
+        val t = cached ?: return null
+        val roster = deviceGroup()?.view()?.extensions?.let { DeviceRosterRules.rosterOf(it) } ?: return null
+        return owed
+            .filter { (slot, due) ->
+                due.first < due.second &&
+                    t.approvals.any { it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.MADE } &&
+                    roster.device(slot)?.let { it.status == DeviceStatusV1.ACTIVE && it.addToAllChats && it.linkedBy == ownSlot } == true
+            }.minOfOrNull { it.value.first }
+    }
 
     private suspend fun siblingWelcomes(
         chat: HexKey,
@@ -2914,6 +2945,15 @@ class MarmotDeviceGroupManager internal constructor(
 
     /** Sibling Welcome carriers handed to the front end whose publication has no outcome yet, by event id: (target slot, KeyPackageRef) and when. */
     private val carriersInFlight = HashMap<HexKey, Triple<HexKey, HexKey, Long>>()
+
+    /**
+     * Every sibling Welcome carrier this run made, by event id: (target slot, KeyPackageRef), kept
+     * while the carrier is in flight or still in the durable outbox. A carrier no relay accepted
+     * stays owed there and goes out again from it, so no fresh carrier of its Welcome is made while it
+     * waits ([carrierQueued]). Memory only: after a restart the outbox's carriers are opaque, so a
+     * repair may make one more carrier per restart, never one a pass.
+     */
+    private val carriersMade = HashMap<HexKey, Pair<HexKey, HexKey>>()
     private val carrierLock = Mutex()
 
     private suspend fun carrierHandedOff(
@@ -2921,7 +2961,23 @@ class MarmotDeviceGroupManager internal constructor(
         toSlot: HexKey,
         ref: HexKey,
         now: Long,
-    ) = carrierLock.withLock { carriersInFlight[carrier.signedEvent.id] = Triple(toSlot, ref, now) }
+    ) = carrierLock.withLock {
+        carriersInFlight[carrier.signedEvent.id] = Triple(toSlot, ref, now)
+        carriersMade[carrier.signedEvent.id] = toSlot to ref
+    }
+
+    /** Whether a carrier of the Welcome for ([toSlot], [ref]) this run made still waits in the durable outbox. */
+    private suspend fun carrierQueued(
+        toSlot: HexKey,
+        ref: HexKey,
+    ): Boolean {
+        loadOutbox()
+        val queued = outbox.mapTo(HashSet()) { it.signedEvent.id }
+        return carrierLock.withLock {
+            carriersMade.keys.retainAll { it in queued || it in carriersInFlight }
+            carriersMade.any { (id, c) -> id in queued && c.first == toSlot && c.second == ref }
+        }
+    }
 
     /** Whether a carrier of the Welcome for ([toSlot], [ref]) still waits for its outcome; one older than [CARRIER_OUTCOME_SECS] has ended with none. */
     private suspend fun carrierUnresolved(
@@ -2947,7 +3003,12 @@ class MarmotDeviceGroupManager internal constructor(
         accepted: Boolean,
         at: Long,
     ) {
-        val carrier = carrierLock.withLock { carriersInFlight.remove(eventId) } ?: return
+        val carrier =
+            carrierLock.withLock {
+                // An accepted carrier is done with, even before the front end acknowledges it.
+                if (accepted) carriersMade.remove(eventId)
+                carriersInFlight.remove(eventId)
+            } ?: return
         if (!accepted) return
         lock.withLock {
             val kps = keyPackages()
@@ -2983,7 +3044,8 @@ class MarmotDeviceGroupManager internal constructor(
                 }
             if (leaf != null && leaf.leafNodeSource != LeafNodeSource.KEY_PACKAGE) continue
             kept.add(r)
-            if (carrierUnresolved(r.toSlot, r.ref, now)) continue
+            // A carrier no relay took yet still waits in the outbox, which sends it again.
+            if (carrierQueued(r.toSlot, r.ref) || carrierUnresolved(r.toSlot, r.ref, now)) continue
             if (r.publishedAt != 0L) {
                 val activity = lastActivity(r.toSlot)
                 if (activity == null || activity < r.publishedAt + REPAIR_AFTER_SECS || now <= r.publishedAt) continue
@@ -3262,10 +3324,12 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun retryStashedSiblingWelcomes(now: Long) {
         val held = membership().stashed
         if (held.isEmpty()) return
-        val roster = roster()
+        // No roster now (the device group not loaded, a move, an unreadable copy): nothing is known
+        // about the senders, so every held Welcome waits. One is dropped only for a roster that lacks its sender.
+        val roster = roster() ?: return
         val issued = keyPackages().issued.mapTo(HashSet()) { it.ref }
         for (st in held) {
-            val live = now < st.notAfter && st.keyPackageRef in issued && roster?.device(st.fromSlot) != null
+            val live = now < st.notAfter && st.keyPackageRef in issued && roster.device(st.fromSlot) != null
             if (live && groupManager.isMember(st.nostrGroupId)) continue
             val done = !live || (SiblingWelcome.parse(st.content)?.let { joinSiblingWelcome(st.fromSlot, it, st.content) } ?: true)
             if (done) saveMembership { mm -> mm.copy(stashed = mm.stashed.filterNot { it.keyPackageRef == st.keyPackageRef }) }
@@ -4192,19 +4256,27 @@ class MarmotDeviceGroupManager internal constructor(
         now: Long,
         chatOrder: List<HexKey>,
     ): List<SiblingAdd> {
-        linkedAddAt?.let { if (now < it) return emptyList() }
+        // Every way out that finds nothing owed clears the slot's next time, so no stale one is left.
+        fun noneOwed(): List<SiblingAdd> = emptyList<SiblingAdd>().also { setLinkedAddOwed(slot, null) }
         val t = trust()
-        val approval = t.approvals.firstOrNull { it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.MADE } ?: return emptyList()
-        val roster = roster() ?: return emptyList()
-        val entry = roster.device(slot) ?: return emptyList()
-        if (entry.status != DeviceStatusV1.ACTIVE || !entry.addToAllChats || entry.linkedBy != ownSlot) return emptyList()
+        val approval = t.approvals.firstOrNull { it.slot == slot && it.outcome == DeviceGroupTrust.Outcome.MADE } ?: return noneOwed()
+        val roster = roster() ?: return noneOwed()
+        val entry = roster.device(slot) ?: return noneOwed()
+        if (entry.status != DeviceStatusV1.ACTIVE || !entry.addToAllChats || entry.linkedBy != ownSlot) return noneOwed()
         val madeAt =
             membership()
                 .links
                 .firstOrNull { it.slot == slot }
                 ?.madeAt
                 ?.takeIf { it > 0 } ?: approval.linkedAt
-        if (now >= madeAt + LINK_CHAT_ADD_SECS) return emptyList()
+        val windowEnds = madeAt + LINK_CHAT_ADD_SECS
+        if (now >= windowEnds) return noneOwed()
+        // Cooling down after the last Add (whichever device it was for): owed, due at the cooldown's end.
+        val cooldown = linkedAddCooldownUntil
+        if (now < cooldown) {
+            setLinkedAddOwed(slot, cooldown to windowEnds)
+            return emptyList()
+        }
         linkedAddLock.withLock { linkedAddBackoff.entries.removeAll { (_, until) -> now >= until || until - now > LINKED_ADD_FAILURE_BACKOFF_SECS } }
         val deviceGroupId = t.trustedNostrGroupId
         // As in [addNewDeviceToChats]: a chat holding an invitation decision waits for a broadcast to
@@ -4234,11 +4306,13 @@ class MarmotDeviceGroupManager internal constructor(
                 continue
             }
             stockWaits[slot to add.ciphersuite]?.remove(mlsId)
-            linkedAddAt = now + sampleSeconds(LINKED_ADD_COOLDOWN_MIN_SECS, LINKED_ADD_COOLDOWN_MAX_SECS)
+            val next = now + sampleSeconds(LINKED_ADD_COOLDOWN_MIN_SECS, LINKED_ADD_COOLDOWN_MAX_SECS)
+            linkedAddCooldownUntil = next
+            // The next Add may be owed; the next pass finds out, and clears it when none is.
+            setLinkedAddOwed(slot, next to windowEnds)
             return listOf(add)
         }
-        linkedAddAt = null
-        return emptyList()
+        return noneOwed()
     }
 
     // ---- private KeyPackage requests (`Private KeyPackages` "Sending") ---------------------------------

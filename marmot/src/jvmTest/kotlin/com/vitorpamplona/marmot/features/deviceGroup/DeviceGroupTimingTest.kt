@@ -386,7 +386,11 @@ class DeviceGroupTimingTest {
                     .deviceGroupEvents
                     .last() // after the founder's implicit accept
             a.groups.onDeviceGroupEventPublished(carrier.signedEvent.id, accepted = false, at = built + 1)
-            // Nothing was accepted, so no time is recorded: the Welcome goes again without waiting for B.
+            // The carrier stays owed in the outbox, which sends it again: no second carrier meanwhile.
+            assertTrue(a.groups.siblingWelcomeRepairs(built + 2).isEmpty())
+            assertTrue(a.groups.peekOutbox().any { it.signedEvent.id == carrier.signedEvent.id })
+            // Once it left the outbox unaccepted, no time is recorded: the Welcome goes again without waiting for B.
+            a.groups.ackOutbox(listOf(carrier.signedEvent.id))
             val again = a.groups.siblingWelcomeRepairs(built + 2).single()
             assertEquals(
                 0L,
