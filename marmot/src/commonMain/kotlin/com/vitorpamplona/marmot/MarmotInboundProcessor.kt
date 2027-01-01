@@ -759,6 +759,8 @@ class MarmotInboundProcessor(
         reference: RatchetTreeReference?,
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+        /** A ReInit Welcome's predecessor, whose resumption PSK it folds in. */
+        predecessor: MlsGroup? = null,
     ): ReferencedTree {
         if (reference == null) return ReferencedTree.Inline
         if (TimeUtils.now().toULong() > reference.availableUntil + RatchetTreeSendPolicy.CLOCK_SKEW_SECS.toULong()) {
@@ -766,7 +768,7 @@ class MarmotInboundProcessor(
         }
         val inspected =
             try {
-                WelcomeInspection.inspect(welcomeBytes, bundle)
+                WelcomeInspection.inspect(welcomeBytes, bundle, predecessor)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 return ReferencedTree.Refused("the Welcome does not open for its ratchet tree: ${e.message}")

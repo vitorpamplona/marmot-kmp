@@ -119,7 +119,8 @@ object WelcomeGiftWrap {
     /**
      * A legacy kind 444 Welcome into a ReInit successor (`features/group-reinit.md`, "Delivery"):
      * the target is an unpublished kind 463 offer, so the rumor names its `KeyPackageRef` in an `i`
-     * tag (lowercase hex), never an `e` tag, beside the group's relays. Sealed and wrapped as
+     * tag (lowercase hex), never an `e` tag, beside the group's relays, and the successor's
+     * [ratchetTree] reference when the Welcome does not carry the tree. Sealed and wrapped as
      * [wrapForRecipient] does.
      */
     suspend fun wrapReInitForRecipient(
@@ -129,13 +130,15 @@ object WelcomeGiftWrap {
         recipientPubKey: HexKey,
         signer: NostrSigner,
         createdAt: Long = TimeUtils.now(),
+        ratchetTree: RatchetTreeReference? = null,
     ): GiftWrapEvent {
+        val tags = listOfNotNull(arrayOf(KEY_PACKAGE_REF_TAG, keyPackageRef.toHexKey()), WelcomeRelaysTag.assemble(relays), ratchetTree?.toTag())
         val welcomeRumor: WelcomeEvent =
             RumorAssembler.assembleRumor(
                 pubKey = signer.pubKey,
                 createdAt = createdAt,
                 kind = WelcomeEvent.KIND,
-                tags = arrayOf(arrayOf(KEY_PACKAGE_REF_TAG, keyPackageRef.toHexKey()), WelcomeRelaysTag.assemble(relays)),
+                tags = tags.toTypedArray(),
                 content = welcomeBase64,
             )
         val sealEvent =

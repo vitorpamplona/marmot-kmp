@@ -1461,8 +1461,29 @@ class MarmotManager(
         nostrGroupId: HexKey,
         staged: MlsGroupManager.StagedCommit,
     ): UploadedTree? {
+        if (ratchetTreeBlobs == null) return null
+        return uploadTreeOf(nostrGroupId, MlsGroup.restore(staged.pendingState, MarmotGroupPolicy))
+    }
+
+    /**
+     * A ReInit successor's Epoch-1 tree, stored as [uploadTree] stores an Add's, on [predecessor]'s
+     * endpoints; the reference its Phase 2 Welcomes carry, released now. Null when no endpoint stored it.
+     */
+    internal suspend fun uploadSuccessorTree(
+        predecessor: HexKey,
+        successor: MlsGroup,
+    ): RatchetTreeReference? {
+        val uploaded = uploadTreeOf(predecessor, successor) ?: return null
+        val reference = uploaded.releasedNow()
+        ratchetTreeBlobLedger?.released(uploaded.blobSha256, reference.availableUntil.toLong())
+        return reference
+    }
+
+    private suspend fun uploadTreeOf(
+        nostrGroupId: HexKey,
+        resulting: MlsGroup,
+    ): UploadedTree? {
         val blobs = ratchetTreeBlobs ?: return null
-        val resulting = MlsGroup.restore(staged.pendingState, MarmotGroupPolicy)
         val tree = inlineTreeBytes(resulting) ?: return null
         val treeKey = RatchetTreeBlob.treeKey(resulting)
         val blob =
@@ -2204,14 +2225,15 @@ class MarmotManager(
      * would: persisted, tracked, subscribed, its system rows' baseline recorded. Its consent is the
      * predecessor's: the successor carries [predecessor]'s invitation record (a pending invitation
      * stays pending, an accepted one stays accepted) and, in a device group, its acceptance and the
-     * siblings that left it themselves.
+     * siblings that left it themselves. Idempotent: a successor already held (a crash after its
+     * adoption) is not adopted again, and the rest is redone.
      */
     internal suspend fun adoptSuccessorGroup(
         nostrGroupId: HexKey,
         group: MlsGroup,
         predecessor: HexKey,
     ) {
-        groupManager.adoptGroup(nostrGroupId, group)
+        if (groupManager.getGroup(nostrGroupId) == null) groupManager.adoptGroup(nostrGroupId, group)
         publishGate.satisfyEmptyObligation(nostrGroupId)
         publishGate.clearGate(nostrGroupId)
         recordRetentionForCurrentEpoch(nostrGroupId)
