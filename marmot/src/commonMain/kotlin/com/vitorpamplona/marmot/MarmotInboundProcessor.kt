@@ -62,6 +62,7 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.verifyId
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -811,10 +812,26 @@ class MarmotInboundProcessor(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
         reference: RatchetTreeReference?,
+    ): WelcomeResult {
+        val tree =
+            try {
+                referencedRatchetTree(reference, welcomeBytes, bundle)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                return WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+            }
+        return joinWithBundle(welcomeBytes, bundle, tree)
+    }
+
+    /** [joinWithBundle] with the out-of-band tree already fetched ([referencedRatchetTree]). */
+    internal suspend fun joinWithBundle(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        tree: ReferencedTree,
     ): WelcomeResult =
         try {
             val ratchetTree =
-                when (val tree = referencedRatchetTree(reference, welcomeBytes, bundle)) {
+                when (tree) {
                     is ReferencedTree.Inline -> null
                     is ReferencedTree.Fetched -> tree.bytes
                     is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
@@ -825,6 +842,8 @@ class MarmotInboundProcessor(
         } catch (e: MarmotAlreadyMemberException) {
             WelcomeResult.AlreadyJoined(e.nostrGroupId)
         } catch (e: Exception) {
+            // A cancelled tree fetch is no failed Welcome: the caller would drop the Welcome for good.
+            if (e is CancellationException) throw e
             Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
             WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
         }
