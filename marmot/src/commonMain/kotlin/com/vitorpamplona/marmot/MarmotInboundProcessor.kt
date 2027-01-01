@@ -31,6 +31,7 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
+import com.vitorpamplona.marmot.groups.leavesGoneFrom
 import com.vitorpamplona.marmot.groups.selfRemoveLeaves
 import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
@@ -1244,7 +1245,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     leavers,
                                     committer = attributed.senderIdentityHex,
-                                    selfRemovedLeaves = leavingLeaves,
+                                    selfRemovedLeaves = leavesGoneFrom(leavingLeaves) { groupManager.snapshot(groupId) },
                                 )
                             } else {
                                 GroupEventResult.Error(
@@ -1344,7 +1345,7 @@ class MarmotInboundProcessor(
                                     groupManager.currentEpoch(groupId) ?: 0,
                                     preState?.let(::selfRemoveSenders).orEmpty(),
                                     committer = committer,
-                                    selfRemovedLeaves = preState?.let(::selfRemoveLeaves).orEmpty(),
+                                    selfRemovedLeaves = leavesGoneFrom(preState?.let(::selfRemoveLeaves).orEmpty()) { groupManager.snapshot(groupId) },
                                 )
                             }
                         }
