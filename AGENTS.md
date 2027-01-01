@@ -84,7 +84,9 @@ checked against MDK, the reference implementation (<https://github.com/marmot-pr
   and Quartz's `PlatformLock`/`ConcurrentMap`.
 - Persisted formats are API: a store's bytes, a marker string, a derivation label. Changing one
   breaks every device that already wrote it.
-- JVM target is 21, Quartz's: a library can't target a lower JVM than its dependencies. Releases
+- JVM target is 21, Quartz's: a library can't target a lower JVM than its dependencies. Builds run
+  on JDK 25 (CI, releases, cloud sessions), and the JVM target compiles with `-Xjdk-release=21`, so
+  a call to an API newer than JDK 21 fails the build instead of a consumer's JVM; keep it. Releases
   follow semantic versioning, and Amethyst pins a version.
 - Compiler warnings are errors in every compilation (`warningsAsErrors`, on by default and in the
   pre-push hook); `-PwarningsAsErrors=false` turns it off locally while iterating.
