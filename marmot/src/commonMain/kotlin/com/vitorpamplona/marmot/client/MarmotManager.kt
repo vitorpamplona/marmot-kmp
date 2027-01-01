@@ -738,9 +738,16 @@ class MarmotManager(
      * What does work is the ordinary invite path. With the MLS state gone, a new Welcome
      * is not "already a member" and joins; an admin removes this member and adds it back.
      * Nothing is published: a SelfRemove at our stale epoch would decrypt for no one.
-     * The decrypted history stays on disk, so it is back when the group is.
+     * The decrypted history stays on disk, so it is back when the group is, and so does the
+     * invitation answer: a chat held here with no record (founded here, or joined before records
+     * existed) gets an accepted one, so the admin's new Welcome is not asked about as an invitation.
      */
     suspend fun resetOutOfSyncGroup(nostrGroupId: HexKey) {
+        if (groupManager.isMember(nostrGroupId) && deviceGroups?.isTrustedDeviceGroup(nostrGroupId) != true) {
+            invitationBook.update(nostrGroupId) { prev ->
+                prev ?: MarmotInvitation(nostrGroupId, inviter = null, welcomeId = null, receivedAt = TimeUtils.now(), state = MarmotInvitation.State.ACCEPTED)
+            }
+        }
         subscriptionManager.unsubscribeGroup(nostrGroupId)
         publishGate.forget(nostrGroupId)
         groupManager.removeGroupState(nostrGroupId)
@@ -4910,7 +4917,9 @@ class MarmotManager(
                 // A chat the account founded on another device (no inviter) is no invitation to tell about.
                 acceptedOnOtherDevice = accepted && inviter != null,
             )
-        invitationBook.update(nostrGroupId) { record }
+        // A chat this device already answered for (re-added after [resetOutOfSyncGroup]) is no new
+        // invitation: the answer stands unless local policy now holds the inviter.
+        invitationBook.update(nostrGroupId) { prev -> if (prev != null && !prev.isPending && !policyHolds) prev else record }
     }
 
     /**
