@@ -112,7 +112,10 @@ enum class ReInitSuccessorStatus {
     /** A day passed (or the abandonment deadline) without the successor: the notice shows. */
     NOT_RECEIVED,
 
-    /** The user dismissed the notice; the predecessor is marked erased and its unused offers are gone. */
+    /**
+     * The user dismissed the notice; the predecessor is erased: its resumption PSKs are wiped from
+     * its MLS state (memory and store) and its unused offers are gone.
+     */
     DISMISSED,
 }
 
@@ -133,12 +136,12 @@ enum class ReInitSuccessorStatus {
  * and seals one Welcome per leaf ([completeUpgrade], Phase 2). [advance] drives all of it, with the
  * auto-upgrade tiers and the random delays before the request and before the commit.
  *
- * A predecessor is retired: its traffic is dropped once the ReInit settled, and it is marked erased
- * (MDK's `resumption_psk_erased`) with its unused offers wiped at the abandonment deadline, when the
- * successor joins, or when the user dismisses the "successor not received" notice
- * ([successorStatus]). The mark refuses every later ReInit Welcome into it; the resumption PSK
- * itself stays in the predecessor's MLS state, which mls-kmp has no call to wipe yet (see
- * [ReInitPredecessor.erased]).
+ * A predecessor is retired: its traffic is dropped once the ReInit settled, and it is erased
+ * (MDK's `resumption_psk_erased`) at the abandonment deadline, when the successor joins, or when
+ * the user dismisses the "successor not received" notice ([successorStatus]): its unused offers
+ * are wiped, its resumption PSKs are wiped from its MLS state and the wiped state saved
+ * ([MlsGroupManager.wipeResumptionPsks][com.vitorpamplona.marmot.groups.MlsGroupManager.wipeResumptionPsks]),
+ * and the mark refuses every later ReInit Welcome into it (see [ReInitPredecessor.erased]).
  *
  * Kinds 462 and 463 go through a durable outbox kept in [store]: a crash or an offline relay
  * does not lose one, and [advance] sends what is still owed.
@@ -703,7 +706,7 @@ class MarmotGroupReInit internal constructor(
                     pendingWelcomes = s.pendingWelcomes.filterNot { it.id in ids } + staged.welcomes,
                     lineage = s.lineage + (oldId to newNostrId),
                     links = s.links.withLink(linkOf(oldId, newNostrId, held)),
-                    // MDK's `resumption_psk_erased`: see [ReInitPredecessor.erased] for what it covers.
+                    // MDK's `resumption_psk_erased`: the mark here, the PSK wiped below.
                     predecessors = s.predecessors.map { if (it.nostrGroupId == oldId) it.copy(erased = true) else it },
                     deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == oldId },
                     phase2 = s.phase2.filterNot { it.oldNostrGroupId == oldId },
@@ -711,6 +714,7 @@ class MarmotGroupReInit internal constructor(
             )
             retired.forEach { it.wipe() }
         }
+        wipeResumptionPsk(oldId)
         // The successor's state holds the creator key now; the record's copy is gone with it.
         upgrade.creatorPrivateKey.fill(0)
         val sealed = staged.welcomes.mapNotNull { it.toDelivery() }
@@ -1268,6 +1272,7 @@ class MarmotGroupReInit internal constructor(
             )
             retired.forEach { it.wipe() }
         }
+        wipeResumptionPsk(oldId)
         Log.d(TAG) { "Followed the ReInit of ${oldId.take(8)}… into ${newNostrId.take(8)}…" }
         if (alreadyHeld) return MarmotIngestResult.AlreadyInGroup(newNostrId)
         return MarmotIngestResult.JoinedGroup(newNostrId, needsKeyPackageRotation = false)
@@ -1393,8 +1398,14 @@ class MarmotGroupReInit internal constructor(
             if (m.groupManager.getGroup(groupId)?.reInitPending == null) continue
             if (predecessorRecord(groupId) == null) onSettled(groupId, now)
         }
-        val lapsed = mutex.withLock { state().predecessors.filter { !it.erased && now >= it.abandonmentDeadline }.map { it.nostrGroupId } }
+        val (lapsed, erased) =
+            mutex.withLock {
+                val p = state().predecessors
+                p.filter { !it.erased && now >= it.abandonmentDeadline }.map { it.nostrGroupId } to p.filter { it.erased }.map { it.nostrGroupId }
+            }
         lapsed.forEach { erase(it) }
+        // A crash between an erase's mark and its wipe left the PSK behind: wipe it now.
+        erased.filter { m.groupManager.getGroup(it)?.resumptionPskWiped == false }.forEach { wipeResumptionPsk(it) }
         // Only where a retry can decide: the predecessor settled its ReInit, or is gone. One still
         // waiting for its commit is left alone until [onSettled].
         mutex
@@ -1403,9 +1414,31 @@ class MarmotGroupReInit internal constructor(
             .forEach { retryDeferred(it) }
     }
 
+    /**
+     * MDK's `resumption_psk_erased`, for real: wipes [nostrGroupId]'s resumption PSKs from its MLS
+     * state and saves it. Called after the erased mark is saved, outside [mutex]; a failure is
+     * logged and the next [advance] sweep retries it.
+     */
+    private suspend fun wipeResumptionPsk(nostrGroupId: HexKey) {
+        try {
+            m.groupManager.wipeResumptionPsks(nostrGroupId)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Could not wipe the resumption PSKs of ${nostrGroupId.take(8)}…", e)
+        }
+    }
+
     private suspend fun erase(
         nostrGroupId: HexKey,
         dismissed: Boolean = false,
+    ) {
+        eraseMark(nostrGroupId, dismissed)
+        wipeResumptionPsk(nostrGroupId)
+    }
+
+    private suspend fun eraseMark(
+        nostrGroupId: HexKey,
+        dismissed: Boolean,
     ) = mutex.withLock {
         val s = state()
         val retired = s.offers.filter { it.oldNostrGroupId == nostrGroupId }

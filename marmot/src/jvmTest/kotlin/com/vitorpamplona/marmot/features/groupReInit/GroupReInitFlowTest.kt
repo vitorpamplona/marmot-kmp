@@ -47,6 +47,8 @@ import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
@@ -86,10 +88,11 @@ class GroupReInitFlowTest {
     ) {
         val signer = NostrSignerInternal(KeyPair())
         val published = mutableListOf<Event>()
+        val stateStore = SnapshotStateStore()
         val manager =
             MarmotManager(
                 signer,
-                SnapshotStateStore(),
+                stateStore,
                 SnapshotMessageStore(),
                 SnapshotBundleStore(),
                 publisher =
@@ -247,6 +250,78 @@ class GroupReInitFlowTest {
                     .outbound.signedEvent
             assertIs<MarmotIngestResult.Message>(alice.manager.ingest(reply))
         }
+
+    /**
+     * Finding 6: an erased predecessor's resumption PSKs are gone from its MLS state in memory and
+     * in the stored copy, whichever way it was erased: the admin finishing Phase 2, a member
+     * joining the successor, or a member dismissing the "successor not received" notice.
+     */
+    @Test
+    fun anErasedPredecessorKeepsNoResumptionPskInItsStoredState() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member()
+            val carol = Member()
+            classicalGroup(alice, bob, carol)
+            var mark = bus.size
+            alice.manager.reInit.requestUpgrade(g)
+            bob.sync(mark)
+            carol.sync(mark)
+            alice.sync(bus.size - 2)
+            mark = bus.size
+            assertTrue(alice.manager.reInit.commitUpgrade(g))
+            bob.sync(mark)
+            carol.sync(mark)
+            listOf(alice, bob, carol).forEach { it.settle() }
+
+            val members = listOf(alice, bob, carol)
+            // The secrets each device holds of the frozen predecessor, before any erase.
+            val secrets =
+                members.associateWith { m ->
+                    val state = MlsGroupState.decodeTls(assertNotNull(m.stateStore.load(g)))
+                    assertTrue(state.epochSecrets.resumptionPsk.isNotEmpty())
+                    assertTrue(state.resumptionPsks.isNotEmpty())
+                    listOf(state.epochSecrets.resumptionPsk) + state.resumptionPsks.values + state.retainedEpochs.map { it.resumptionPsk }.filter { it.isNotEmpty() }
+                }
+
+            // Alice erases on finishing Phase 2, Bob on joining, Carol on dismissing the notice.
+            val successor = assertNotNull(alice.manager.reInit.completeUpgrade(g))
+            val bobsWelcome =
+                alice.manager.reInit
+                    .pendingWelcomes()
+                    .single { it.recipientPubKey == bob.pubKey }
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(bobsWelcome.giftWrapEvent))
+            carol.manager.reInit.dismissSuccessorNotice(g)
+            assertEquals(ReInitSuccessorStatus.DISMISSED, carol.manager.reInit.successorStatus(g))
+
+            for (m in members) {
+                assertTrue(assertNotNull(m.manager.reInit.predecessorRecord(g)).erased)
+                assertTrue(
+                    m.manager.groupManager
+                        .getGroup(g)!!
+                        .resumptionPskWiped,
+                )
+                val stored = assertNotNull(m.stateStore.load(g))
+                val state = MlsGroupState.decodeTls(stored)
+                assertTrue(state.epochSecrets.resumptionPsk.isEmpty())
+                assertTrue(state.resumptionPsks.isEmpty())
+                assertTrue(state.retainedEpochs.all { it.resumptionPsk.isEmpty() })
+                for (secret in secrets.getValue(m)) assertFalse(stored.containsRun(secret), "a resumption PSK is still stored")
+                // Still a loadable, frozen predecessor.
+                val restored = MlsGroup.restore(state)
+                assertTrue(restored.reInitPending != null)
+                assertTrue(restored.resumptionPskWiped)
+            }
+            // The successor is untouched.
+            assertEquals(
+                1L,
+                bob.manager.groupManager
+                    .getGroup(successor)!!
+                    .epoch,
+            )
+        }
+
+    private fun ByteArray.containsRun(needle: ByteArray): Boolean = (0..size - needle.size).any { i -> needle.indices.all { this[i + it] == needle[it] } }
 
     @Test
     fun aBackupOfThePredecessorRestoresIntoTheSuccessorThroughItsReInitLink() =

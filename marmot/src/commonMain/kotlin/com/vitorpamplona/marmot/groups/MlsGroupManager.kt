@@ -1516,6 +1516,21 @@ class MlsGroupManager(
             removeGroupStateUnlocked(nostrGroupId)
         }
 
+    /**
+     * Erases [nostrGroupId]'s resumption PSKs ([MlsGroup.wipeResumptionPsks]) and saves the wiped
+     * state over the stored one: for a predecessor a ReInit retired, so neither memory nor the
+     * store keeps the secret that founds or joins its successor. Returns false when the group is
+     * not held here; a group already wiped is not saved again.
+     */
+    suspend fun wipeResumptionPsks(nostrGroupId: HexKey): Boolean =
+        mutex.withLock {
+            val group = groups[nostrGroupId] ?: return@withLock false
+            if (group.resumptionPskWiped) return@withLock true
+            group.wipeResumptionPsks()
+            persistGroup(nostrGroupId)
+            true
+        }
+
     private suspend fun removeGroupStateUnlocked(nostrGroupId: HexKey) {
         groups = groups - nostrGroupId
         retainedEpochs = retainedEpochs - nostrGroupId

@@ -153,11 +153,11 @@ class ReInitPredecessor(
     val abandonmentDeadline: Long,
     /**
      * MDK's `resumption_psk_erased`: the deadline passed, the successor joined, or the notice was
-     * dismissed. Its unused offers are gone (their private keys zeroed in memory) and no ReInit
-     * Welcome joins it any more. The resumption PSK itself is NOT gone: it stays in the
-     * predecessor's MLS state (`MlsGroupState`'s epoch secrets and retained resumption PSKs) in the
-     * app's `MlsGroupStateStore`, because mls-kmp has no call yet to wipe a frozen group's
-     * resumption secrets.
+     * dismissed. Its unused offers are gone (their private keys zeroed in memory), no ReInit
+     * Welcome joins it any more, and its resumption PSKs (the epoch secrets' and the retained ones)
+     * are zeroed in the predecessor's MLS state, which is saved to the app's `MlsGroupStateStore`
+     * wiped. The mark is saved first; should the process die before the wipe, the next
+     * [MarmotGroupReInit.advance] sweep wipes every erased predecessor still holding its PSK.
      */
     val erased: Boolean = false,
     /** The user dismissed the "successor not received" notice. */
