@@ -1945,6 +1945,29 @@ fun selfRemoveLeaves(state: MlsGroupState): List<LeafNode> {
 }
 
 /**
+ * The [leaves] no longer in [state]'s tree: of the pooled SelfRemove leaves read before a Commit
+ * merged, the ones it actually removed. A Commit that did not sweep the pool (its committer never
+ * saw the proposal) leaves them in the tree, and the pool is cleared all the same. [stateAfter] is
+ * read only when there are leaves. Every leaf when the group is gone; none when the tree does not read.
+ */
+fun leavesGoneFrom(
+    leaves: List<LeafNode>,
+    stateAfter: () -> MlsGroupState?,
+): List<LeafNode> {
+    if (leaves.isEmpty()) return leaves
+    val state = stateAfter() ?: return leaves
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree after a Commit", e)
+            return emptyList()
+        }
+    val present = (0 until tree.leafCount).mapNotNull { tree.getLeaf(it)?.signatureKey }
+    return leaves.filter { leaf -> present.none { it.contentEquals(leaf.signatureKey) } }
+}
+
+/**
  * A message [MlsGroupManager.decryptAndAttribute] opened, and the BasicCredential identity (hex) its
  * sender leaf held in the epoch it was sent in; null when that leaf has no Basic credential.
  */

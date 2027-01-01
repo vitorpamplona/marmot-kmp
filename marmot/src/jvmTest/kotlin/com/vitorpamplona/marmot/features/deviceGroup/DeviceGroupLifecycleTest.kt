@@ -200,6 +200,9 @@ class DeviceGroupLifecycleTest {
             assertFailsWith<MarmotDeviceUnlinkedException> { b.manager.generateKeyPackageEvent(relays = emptyList()) }
             assertTrue(b.manager.rotateConsumedKeyPackages(relays = emptyList()).isEmpty())
             assertTrue(b.manager.replaceStaleKeyPackages(relays = emptyList()).isEmpty())
+            // Its periodic refresh is off too, and never falls due, so a refresh timer sleeps.
+            assertTrue(b.manager.refreshAgedKeyPackages(relays = emptyList(), now = now + 30 * 24 * 3600L).isEmpty())
+            assertNull(b.manager.nextKeyPackageRefreshAt())
             assertTrue(b.groups.peekOutbox().isEmpty())
             // Nor does it upgrade a chat by ReInit or ask for offers.
             assertTrue(

@@ -397,6 +397,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // render time means the rows land in the same log as the messages
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
+            noteGroupStateInput(result.groupId)
             syncGroupSystemRows(result.groupId, actor = result.committer, leavers = result.departedBySelfRemove)
             if (result.selfRemovedLeaves.isNotEmpty()) deviceGroups?.onSelfRemoved(result.groupId, result.selfRemovedLeaves)
             // A ReInit Welcome that arrived before this commit froze the group can join now.
@@ -405,6 +406,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
         }
 
         is GroupEventResult.ProposalStaged -> {
+            noteGroupStateInput(result.groupId)
             MarmotIngestResult.ProposalStaged(result.groupId, result.senderLeafIndex)
         }
 

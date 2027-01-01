@@ -34,6 +34,7 @@ import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.utils.Log
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -363,14 +364,20 @@ class DeviceGroupSignIns(
      * What this device should do to its own slot (`foundation/key-packages.md`, "A publication the
      * device did not make"): publish a new KeyPackage of each suite in [republish] (`0x0001` for the
      * primary slot), announced first like any other; delete [deleteById] by event id only (they are
-     * dated too far ahead to outrank, so a newer one of ours could not replace them). After a refill,
-     * call [ownSlotRefilled].
+     * dated too far ahead to outrank, so a newer one of ours could not replace them), then publish a
+     * new KeyPackage of each suite in [republishAfterDeletion] once a relay accepted that deletion
+     * (MDK `replace_foreign_slot_publications_for`). After a refill, call [ownSlotRefilled].
      */
     class OwnSlotAction(
         val republish: Set<Int> = emptySet(),
         val deleteById: List<KeyPackageEvent> = emptyList(),
         /** The slot was emptied (a complete read found nothing there): [republish] is a refill. */
         val refill: Boolean = false,
+        /**
+         * The suites whose slot holds only a publication in [deleteById]: republishing before the deletion
+         * lands changes nothing, since ours cannot outrank it, so publish these only after a relay took it.
+         */
+        val republishAfterDeletion: Set<Int> = emptySet(),
     ) {
         val isEmpty: Boolean get() = republish.isEmpty() && deleteById.isEmpty()
     }
@@ -392,7 +399,8 @@ class DeviceGroupSignIns(
             }
         // A new book waits a day before refilling an empty slot: the first reads after an upgrade or a
         // first publication may not show this device's KeyPackage yet.
-        return (loaded ?: SignInBook(lastRefill = now ?: 0)).also { cached = it }
+        // Read outside a check (the list, the warning, an answer), the book starts its day now too.
+        return (loaded ?: SignInBook(lastRefill = now ?: TimeUtils.now())).also { cached = it }
     }
 
     private suspend fun save(book: SignInBook) {
@@ -440,6 +448,7 @@ class DeviceGroupSignIns(
                     }
                 }
             val republish = HashSet<Int>()
+            val republishAfterDeletion = HashSet<Int>()
             val deleteById = ArrayList<KeyPackageEvent>()
             val warning = book.warning.toMutableList()
             val supported = manager.supportedCiphersuites
@@ -450,9 +459,14 @@ class DeviceGroupSignIns(
                     val current = versions.sortedWith(compareByDescending<KeyPackageEvent> { it.createdAt }.thenBy { it.id }).first()
                     val signatureKey = signatureKeyOf(current)
                     if (signatureKey != null && sha256(signatureKey).toHexKey() in heldSet) return@forEach
-                    // Not made here: replace it, or delete it by id when it is dated past what this device would sign.
-                    if (current.createdAt > now + KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS) deleteById.add(current)
-                    if (suite in supported) republish.add(suite)
+                    // Not made here: replace it, or delete it by id when it is dated past what this device would
+                    // sign; a newer one of ours cannot outrank that, so it is replaced only after the deletion lands.
+                    if (current.createdAt > now + KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS) {
+                        deleteById.add(current)
+                        if (suite in supported) republishAfterDeletion.add(suite)
+                    } else if (suite in supported) {
+                        republish.add(suite)
+                    }
                     // A valid current-profile KeyPackage another key made warns, on this device only.
                     val valid = ranked.firstOrNull { it.event.id == current.id }
                     if (valid != null && signatureKey != null) {
@@ -465,7 +479,7 @@ class DeviceGroupSignIns(
                 }
             // An emptied slot (`own_slot.rs`): a complete read shows nothing current of ours there.
             var refill = false
-            if (read.complete && republish.isEmpty() && ranked.none { it.slot == ownSlot } && now - book.lastRefill >= SLOT_REFILL_MIN_AGE_SECS) {
+            if (read.complete && republish.isEmpty() && republishAfterDeletion.isEmpty() && ranked.none { it.slot == ownSlot } && now - book.lastRefill >= SLOT_REFILL_MIN_AGE_SECS) {
                 val roster = groups.roster()
                 val listed = !t.trustsDeviceGroup || roster?.device(ownSlot) != null
                 if (listed && manager.keyPackageRotationManager.hasActiveKeyPackages()) {
@@ -493,6 +507,8 @@ class DeviceGroupSignIns(
             val others =
                 ranked.filter { c ->
                     if (ownSuite(c.slot) != null) return@filter false
+                    // A KeyPackage carrying a key this device holds is this device's, wherever it was published.
+                    if (sha256(c.keyPackage.leafNode.signatureKey).toHexKey() in heldSet) return@filter false
                     // A secondary slot of a roster device counts as it only when its leaf lists the suite.
                     val known =
                         roster?.devices.orEmpty().any { d -> c.ciphersuite in leafSuites[d.slot].orEmpty() && derivesFrom(d.slot, c.ciphersuite, c.slot) } ||
@@ -546,7 +562,7 @@ class DeviceGroupSignIns(
             book = book.copy(entries = kept, warning = warning, heldKeys = held)
             book = gather(book, now)
             save(book)
-            Result(listedLocked(book), OwnSlotAction(republish, deleteById, refill))
+            Result(listedLocked(book), OwnSlotAction(republish, deleteById, refill, republishAfterDeletion))
         }
 
     /** The sign-ins to show, as the roster stands now. */

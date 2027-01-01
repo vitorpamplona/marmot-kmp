@@ -271,6 +271,36 @@ class MarmotLeaveProposalTest {
         }
 
     @Test
+    fun `a pooled SelfRemove a Commit did not sweep is no departure`() =
+        runBlocking {
+            val alice = Fixture()
+            val bob = Fixture()
+            val carol = Fixture()
+            alice.manager.createCurrentProfileGroup(
+                nostrGroupId = nostrGroupId,
+                relays = listOf("wss://relay.invalid"),
+                profile = GroupProfileV1("departures", ""),
+            )
+            val (_, welcomes) =
+                alice.manager.addMembers(
+                    nostrGroupId,
+                    listOf(bob, carol).map { it.manager.generateKeyPackageEvent(relays = emptyList()) },
+                    emptyList(),
+                )
+            welcomes.forEach { delivery ->
+                listOf(bob, carol).first { it.signer.pubKey == delivery.recipientPubKey }.manager.ingest(delivery.giftWrapEvent)
+            }
+
+            // Carol's SelfRemove reaches bob only; alice commits without it, and the epoch change clears bob's pool.
+            bob.manager.ingest(carol.manager.leaveGroup(nostrGroupId).signedEvent)
+            val update = alice.manager.selfUpdate(nostrGroupId, emptyList())
+            val inbound = bob.manager.ingest(update.signedEvent)
+            assertIs<MarmotIngestResult.Commit>(inbound)
+            assertEquals(3, bob.manager.memberCount(nostrGroupId), "carol is still a member")
+            assertTrue(inbound.inner.selfRemovedLeaves.isEmpty(), "a leaf still in the tree did not leave")
+        }
+
+    @Test
     fun `a staged SelfRemove survives a restart`() =
         runBlocking {
             val alice = Fixture()

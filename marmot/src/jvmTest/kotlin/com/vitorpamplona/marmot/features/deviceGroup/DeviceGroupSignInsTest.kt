@@ -215,7 +215,36 @@ class DeviceGroupSignInsTest {
             assertTrue(copied.ownSlot.isEmpty)
             // One dated past what this device would sign is deleted by id.
             val ahead = resign(b, b.publish(), slot = a.slot(), createdAt = now + 3600)
-            assertEquals(listOf(ahead.id), check(a, listOf(own, ahead)).ownSlot.deleteById.map { it.id })
+            val aheadResult = check(a, listOf(own, ahead)).ownSlot
+            assertEquals(listOf(ahead.id), aheadResult.deleteById.map { it.id })
+            // A newer KeyPackage of ours cannot outrank it, so it is replaced only once a relay took the deletion.
+            assertTrue(aheadResult.republish.isEmpty(), "nothing is republished while the far-future one stands")
+            assertEquals(setOf(1), aheadResult.republishAfterDeletion)
+        }
+
+    @Test
+    fun thisDevicesOwnKeyPackageInAnotherSlotIsNoSignIn() =
+        runBlocking {
+            val a = Device(KeyPair())
+            a.groups.start()
+            val own = a.publish()
+            check(a, listOf(own))
+            // A KeyPackage this device minted, in a slot it no longer calls its own (a reset that kept its trust).
+            val elsewhere = resign(a, own, slot = "ab".repeat(32), createdAt = own.createdAt + 1)
+            val result = check(a, listOf(own, elsewhere))
+            assertTrue(result.signIns.isEmpty(), "a KeyPackage carrying a key this device holds is this device's")
+        }
+
+    @Test
+    fun aBookFirstReadOutsideACheckStillWaitsADayBeforeRefilling() =
+        runBlocking {
+            val a = Device(KeyPair())
+            a.groups.start()
+            a.publish()
+            // The devices screen reads the list before the first check runs.
+            assertTrue(a.signIns.signIns().isEmpty())
+            assertTrue(a.signIns.compromiseWarning(now).isEmpty())
+            assertFalse(check(a, emptyList()).ownSlot.refill, "a new book waits a day")
         }
 
     @Test
