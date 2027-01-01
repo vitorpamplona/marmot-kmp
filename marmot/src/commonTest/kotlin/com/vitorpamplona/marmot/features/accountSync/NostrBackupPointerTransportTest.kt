@@ -21,6 +21,7 @@
 package com.vitorpamplona.marmot.features.accountSync
 
 import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -40,5 +41,16 @@ class NostrBackupPointerTransportTest {
         assertFalse(NostrBackupPointerTransport.isPointer(pointer(arrayOf("d", "e5".repeat(32))), account, address))
         assertFalse(NostrBackupPointerTransport.isPointer(pointer(arrayOf("client", "Amethyst")), account, address))
         assertFalse(NostrBackupPointerTransport.isPointer(pointer(arrayOf("d", address)), "f6".repeat(32), address))
+    }
+
+    /** The writer's view is complete only when every relay asked ended its stored events: one relay's EOSE is not enough. */
+    @Test
+    fun everyRelayMustEndItsStoredEventsForAFullView() {
+        val a = NormalizedRelayUrl("wss://a.example/")
+        val b = NormalizedRelayUrl("wss://b.example/")
+        assertTrue(NostrBackupPointerTransport.everyRelayServed(setOf(a, b), mapOf(a to "eose", b to "eose")))
+        assertFalse(NostrBackupPointerTransport.everyRelayServed(setOf(a, b), mapOf(a to "eose")))
+        assertFalse(NostrBackupPointerTransport.everyRelayServed(setOf(a, b), mapOf(a to "eose", b to "closed:error")))
+        assertFalse(NostrBackupPointerTransport.everyRelayServed(emptySet(), emptyMap()))
     }
 }

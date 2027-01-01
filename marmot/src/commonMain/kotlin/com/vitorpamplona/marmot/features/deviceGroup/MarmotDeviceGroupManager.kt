@@ -5004,13 +5004,26 @@ class MarmotDeviceGroupManager internal constructor(
      * bundle gives it.
      */
     suspend fun backupChats(now: Long): List<Pair<HexKey, List<HistoryEvent>>> =
-        groupManager.activeGroupIds().sorted().mapNotNull { nostrId ->
-            if (isOwnDeviceGroup(nostrId) || !groupManager.isMember(nostrId)) return@mapNotNull null
-            val chat = groupManager.getGroup(nostrId)?.groupId?.toHexKey() ?: return@mapNotNull null
-            if (!HistoryBundles.isChat(chat)) return@mapNotNull null
-            val events = historyOf(nostrId, now)
-            if (events.isEmpty()) null else chat to events
+        buildList {
+            forEachBackupChat(now) { chat, events ->
+                add(chat to events)
+                true
+            }
         }
+
+    /** [backupChats] one chat at a time, loading each one's history only when [each] asks for it; stops once [each] returns false. */
+    suspend fun forEachBackupChat(
+        now: Long,
+        each: suspend (chat: HexKey, history: List<HistoryEvent>) -> Boolean,
+    ) {
+        for (nostrId in groupManager.activeGroupIds().sorted()) {
+            if (isOwnDeviceGroup(nostrId) || !groupManager.isMember(nostrId)) continue
+            val chat = groupManager.getGroup(nostrId)?.groupId?.toHexKey() ?: continue
+            if (!HistoryBundles.isChat(chat)) continue
+            val events = historyOf(nostrId, now)
+            if (events.isNotEmpty() && !each(chat, events)) return
+        }
+    }
 
     /** The Nostr group id of the chat with MLS group id [chat] when this device belongs to it through its own leaf, not a device group. */
     fun backupChatNostrId(chat: HexKey): HexKey? =

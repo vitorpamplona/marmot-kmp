@@ -83,13 +83,13 @@ class BackupKeys(
             backupId: ByteArray,
         ): ByteArray {
             val h = key.version.hkdf
-            return h.expand(h.extract(key.encoded, indexSalt(key.version)), backupId, 32)
+            return BackupArchives.wiping(h.extract(key.encoded, indexSalt(key.version))) { h.expand(it, backupId, 32) }
         }
 
         /** The backup pointer's `d` tag, 64 lowercase hex characters. */
         fun pointerAddress(key: RecoveryPublicKey): HexKey {
             val h = key.version.hkdf
-            return h.expand(h.extract(key.encoded, pointerSalt(key.version)), ADDRESS_INFO, 32).toHexKey()
+            return BackupArchives.wiping(h.extract(key.encoded, pointerSalt(key.version))) { h.expand(it, ADDRESS_INFO, 32).toHexKey() }
         }
 
         fun pointerKey(
@@ -97,7 +97,7 @@ class BackupKeys(
             nonce: ByteArray,
         ): ByteArray {
             val h = key.version.hkdf
-            return h.expand(h.extract(key.encoded, pointerSalt(key.version)), POINTER_KEY_INFO + nonce, 32)
+            return BackupArchives.wiping(h.extract(key.encoded, pointerSalt(key.version))) { h.expand(it, POINTER_KEY_INFO + nonce, 32) }
         }
     }
 }
@@ -359,14 +359,19 @@ class BackupHead(
     /** The index, opened with the recovery key's public half; null when it does not open or breaks the encoding. */
     fun openIndex(key: RecoveryPublicKey): BackupIndex? {
         if (key.version != version) return null
-        val plain = ChaCha20Poly1305.decryptOrNull(encryptedIndex, INDEX_AAD, NONCE, BackupKeys.indexKey(key, id)) ?: return null
+        val plain = BackupArchives.wiping(BackupKeys.indexKey(key, id)) { ChaCha20Poly1305.decryptOrNull(encryptedIndex, INDEX_AAD, NONCE, it) } ?: return null
         return BackupIndex.decode(plain.decodeToString())
     }
 
     /** The archive key, opened with the words' key pair; null unless it opens to exactly 32 bytes. */
     fun openArchiveKey(pair: RecoveryKeyPair): ByteArray? {
         if (pair.version != version) return null
-        return pair.open(context(version, id, encryptedIndex), sealedKey)?.takeIf { it.size == BackupKeys.ARCHIVE_KEY_BYTES }
+        val opened = pair.open(context(version, id, encryptedIndex), sealedKey) ?: return null
+        if (opened.size != BackupKeys.ARCHIVE_KEY_BYTES) {
+            opened.fill(0)
+            return null
+        }
+        return opened
     }
 
     companion object {
@@ -394,7 +399,7 @@ class BackupHead(
             index: BackupIndex,
         ): BackupHead? {
             require(id.size == BackupKeys.BACKUP_ID_BYTES) { "a backup id is 16 bytes" }
-            val encrypted = ChaCha20Poly1305.encrypt(index.encode().encodeToByteArray(), INDEX_AAD, NONCE, BackupKeys.indexKey(key, id))
+            val encrypted = BackupArchives.wiping(BackupKeys.indexKey(key, id)) { ChaCha20Poly1305.encrypt(index.encode().encodeToByteArray(), INDEX_AAD, NONCE, it) }
             val sealed = RecoveryKeys.seal(key, context(key.version, id, encrypted), archiveKey)
             return BackupHead(key.version, id.copyOf(), sealed, encrypted).takeIf { it.encode().size <= BackupArchives.MAX_HEAD_BYTES }
         }
@@ -454,7 +459,7 @@ data class BackupPointer(
     ): String? {
         require(key.version == version) { "a pointer is sealed under its own key version" }
         if (backups.size > BackupArchives.MAX_POINTER_BACKUPS) return null
-        val ct = ChaCha20Poly1305.encrypt(encode().encodeToByteArray(), aad(version), NONCE, BackupKeys.pointerKey(key, nonce))
+        val ct = BackupArchives.wiping(BackupKeys.pointerKey(key, nonce)) { ChaCha20Poly1305.encrypt(encode().encodeToByteArray(), aad(version), NONCE, it) }
         return Base64.encode(nonce + ct).takeIf { it.length <= BackupArchives.MAX_POINTER_CONTENT_BYTES }
     }
 
@@ -483,7 +488,7 @@ data class BackupPointer(
                 if (sealed.size < BackupKeys.POINTER_NONCE_BYTES) return null
                 val nonce = sealed.copyOfRange(0, BackupKeys.POINTER_NONCE_BYTES)
                 val ct = sealed.copyOfRange(BackupKeys.POINTER_NONCE_BYTES, sealed.size)
-                val plain = ChaCha20Poly1305.decryptOrNull(ct, aad(key.version), NONCE, BackupKeys.pointerKey(key, nonce)) ?: return null
+                val plain = BackupArchives.wiping(BackupKeys.pointerKey(key, nonce)) { ChaCha20Poly1305.decryptOrNull(ct, aad(key.version), NONCE, it) } ?: return null
                 val o = BackupArchives.parseObject(plain.decodeToString()) ?: return null
                 if (o.keys != setOf("v", "backups")) return null
                 if (HistoryBundles.number(o["v"]) != key.version.wire.toLong()) return null
@@ -538,6 +543,9 @@ object BackupArchives {
     /** A non-writer takes over after this long without a backup from the writer. */
     const val TAKEOVER_AFTER_SECS = 7 * 24 * 3600L
 
+    /** A new pointer is dated after the one it replaces, at most this far past the writer's clock (MDK `MAX_POINTER_FUTURE_SKEW_SECS`). */
+    const val MAX_POINTER_FUTURE_SKEW_SECS = 5 * 60L
+
     private val SMALL_STATE_AAD = "marmot backup small state v1".encodeToByteArray()
     private val NONCE = ByteArray(12)
     private val json = Json { isLenient = false }
@@ -555,6 +563,17 @@ object BackupArchives {
      */
     fun normalizeServer(raw: String): String? = HistoryDelivery.normalizeServer(raw)
 
+    /** Runs [use] with the derived [key], then wipes it. */
+    internal inline fun <T> wiping(
+        key: ByteArray,
+        use: (ByteArray) -> T,
+    ): T =
+        try {
+            use(key)
+        } finally {
+            key.fill(0)
+        }
+
     internal fun base64(s: String): ByteArray? = runCatching { Base64.decode(s) }.getOrNull()?.takeIf { it.isNotEmpty() && Base64.encode(it) == s }
 
     /** Bundle blob [n]: [plaintext] encrypted as a history bundle, under blob key [n]. */
@@ -562,7 +581,7 @@ object BackupArchives {
         keys: BackupKeys,
         n: Int,
         plaintext: String,
-    ): ByteArray = HistoryBundles.encryptWith(plaintext.encodeToByteArray(), keys.blobKey(n))
+    ): ByteArray = wiping(keys.blobKey(n)) { HistoryBundles.encryptWith(plaintext.encodeToByteArray(), it) }
 
     /**
      * Bundle blob [n], which the index lists as [blob] of [chat]: its bundle, or null unless the bytes
@@ -578,7 +597,7 @@ object BackupArchives {
         now: Long,
     ): HistoryBundles.Parsed? {
         if (!blob.locator.names(ciphertext)) return null
-        val plain = HistoryBundles.decrypt(ciphertext, keys.blobKey(n)) ?: return null
+        val plain = wiping(keys.blobKey(n)) { HistoryBundles.decrypt(ciphertext, it) } ?: return null
         val bundle = HistoryBundles.parse(plain.decodeToString(), chat.chat, now) ?: return null
         if (bundle.from != blob.from || bundle.to != blob.to) return null
         return bundle
@@ -593,7 +612,7 @@ object BackupArchives {
         if (kept.isEmpty()) return null
         val plain = """{"v":1,"items":[${kept.joinToString(",") { it.toJson() }}]}""".encodeToByteArray()
         if (plain.size > MAX_SMALL_STATE_BYTES) return null
-        return ChaCha20Poly1305.encrypt(plain, SMALL_STATE_AAD, NONCE, keys.smallStateKey())
+        return wiping(keys.smallStateKey()) { ChaCha20Poly1305.encrypt(plain, SMALL_STATE_AAD, NONCE, it) }
     }
 
     /** The small-state blob's plaintext, or null unless it is the blob [locator] names and decrypts. */
@@ -603,7 +622,7 @@ object BackupArchives {
         ciphertext: ByteArray,
     ): String? {
         if (!locator.names(ciphertext)) return null
-        return ChaCha20Poly1305.decryptOrNull(ciphertext, SMALL_STATE_AAD, NONCE, keys.smallStateKey())?.decodeToString()
+        return wiping(keys.smallStateKey()) { ChaCha20Poly1305.decryptOrNull(ciphertext, SMALL_STATE_AAD, NONCE, it) }?.decodeToString()
     }
 
     /**

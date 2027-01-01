@@ -279,10 +279,31 @@ object HistoryBundles {
         chat: HexKey,
         events: List<HistoryEvent>,
         maxBytes: Int = INLINE_MAX_PLAINTEXT,
-    ): List<Built> {
+    ): List<Built> = splitStretches(chat, events, maxBytes).map { Built(it.plaintext(), it.from, it.to, it.events) }
+
+    /** One bundle [splitStretches] found, not yet encoded: its stretch and the events it carries. */
+    class Stretch(
+        val chat: HexKey,
+        val from: HistoryPosition,
+        val to: HistoryPosition,
+        val events: List<HistoryEvent>,
+    ) {
+        /** The bundle's plaintext, built on each call. */
+        fun plaintext(): String = encode(chat, from, to, events)
+    }
+
+    /**
+     * The bundles [splitBundles] builds, without their plaintext: a writer that keeps only some of
+     * them (a backup's newest) encodes just those, one at a time, instead of the whole history at once.
+     */
+    fun splitStretches(
+        chat: HexKey,
+        events: List<HistoryEvent>,
+        maxBytes: Int = INLINE_MAX_PLAINTEXT,
+    ): List<Stretch> {
         val sorted = events.filter { it.epoch <= MAX_NUMBER && it.event.createdAt in 0..MAX_NUMBER && (it.retention ?: 0) in 0..MAX_NUMBER }.sortedBy { it.position }
         val items = sorted.map { itemJson(it).toString().encodeToByteArray().size }
-        val out = ArrayList<Built>()
+        val out = ArrayList<Stretch>()
         var current = ArrayList<HistoryEvent>()
         var currentBytes = 0
         var start: HistoryPosition? = null
@@ -303,7 +324,7 @@ object HistoryBundles {
         fun flush() {
             if (current.isEmpty()) return
             val from = start ?: current.first().position
-            out.add(Built(encode(chat, from, current.last().position, current), from, current.last().position, current))
+            out.add(Stretch(chat, from, current.last().position, current))
             start = current.last().position
             current = ArrayList()
             currentBytes = 0

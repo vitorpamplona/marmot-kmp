@@ -34,6 +34,11 @@ class DeviceGroupBackupHost(
 
     override suspend fun backupChats(now: Long): List<Pair<HexKey, List<HistoryEvent>>> = groups.backupChats(now)
 
+    override suspend fun forEachBackupChat(
+        now: Long,
+        each: suspend (chat: HexKey, history: List<HistoryEvent>) -> Boolean,
+    ) = groups.forEachBackupChat(now, each)
+
     override suspend fun smallStateItems(): List<SmallStateItem> = groups.smallState().items.filter { it !is SmallStateItem.Invite }
 
     override suspend fun belongsTo(chat: HexKey): Boolean = groups.backupChatNostrId(chat) != null

@@ -166,7 +166,7 @@ class BackupArchiveTest {
             )
         assertEquals(ledger, BackupLedger.decode(ledger.encode()))
         // Version 1, frozen: a later version adds fields, these bytes keep decoding.
-        val frozen =
+        val frozenV1 =
             (
                 "010120050505050505050505050505050505050505050505050505050505050505050501200606060606060606060606060606060606060606060606" +
                     "060606060606060606070707070707070707070707070707070000000000000008010909090909090909090909090909090909090909090909090909" +
@@ -177,10 +177,33 @@ class BackupArchiveTest {
                     "101010101010101010101010101010111111111111111111111111111111111111111111111111111111111111111100000000000000120000000000" +
                     "000013"
             )
-        assertEquals(frozen, ledger.encode().toHexKey())
-        assertEquals(ledger, BackupLedger.decode(frozen.hexToByteArray()))
+        assertEquals(ledger, BackupLedger.decode(frozenV1.hexToByteArray()))
+        assertNull(
+            BackupLedger
+                .decode(frozenV1.hexToByteArray())
+                .condemned
+                .single()
+                .backupId,
+        )
+        assertEquals(BackupLedger(), BackupLedger.decode(("01" + "00".repeat(12)).hexToByteArray()))
+        // Version 2, frozen: each condemned blob names its backup.
+        val named = ledger.copy(condemned = ledger.condemned.map { it.copy(backupId = "16".repeat(16)) })
+        val frozenV2 =
+            (
+                "020120050505050505050505050505050505050505050505050505050505050505050501200606060606060606060606060606060606060606060606" +
+                    "060606060606060606070707070707070707070707070707070000000000000008010909090909090909090909090909090909090909090909090909" +
+                    "09090909090900000000000000641768747470733a2f2f626c6f73736f6d2e6578616d706c6540400a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a" +
+                    "0a0a0a0a0a0a0a0a0a0a0a0a00000000000000641768747470733a2f2f626c6f73736f6d2e6578616d706c6540850b0b0b0b0b0b0b0b0b0b0b0b0b0b" +
+                    "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c00000000000000641768" +
+                    "747470733a2f2f626c6f73736f6d2e6578616d706c65000000000000000d000000000000000e0000000f011616161616161616161616161616161601" +
+                    "101010101010101010101010101010101010101010101010101010101010101011111111111111111111111111111111111111111111111111111111" +
+                    "1111111100000000000000120000000000000013"
+            )
+        assertEquals(frozenV2, named.encode().toHexKey())
+        assertEquals(named, BackupLedger.decode(frozenV2.hexToByteArray()))
+        assertEquals(ledger, BackupLedger.decode(ledger.encode()))
         assertEquals(BackupLedger(), BackupLedger.decode(BackupLedger().encode()))
-        assertEquals("01" + "00".repeat(12), BackupLedger().encode().toHexKey())
+        assertEquals("02" + "00".repeat(12), BackupLedger().encode().toHexKey())
     }
 
     @Test

@@ -32,18 +32,20 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * before its head is uploaded is abandoned), but it names the account's blobs and its recovery key,
  * so an app still keeps it encrypted at rest.
  *
- * Persisted format, version 1 (frozen once released), Marmot binary profile:
+ * Persisted format, version 2, Marmot binary profile (version 1, frozen, still reads: the same
+ * layout with `CondemnedV1` entries, which name no backup):
  * ```
- * uint8 version = 1;
+ * uint8 version = 2;
  * optional<opaque<V>> kept_recovery_key;      // a device that trusts no device group
  * optional<PendingV1> pending;                 // a backup no relay accepted yet
- * CondemnedV1 condemned<V>;
+ * CondemnedV2 condemned<V>;
  * optional<WriterSeenV1> writer_seen;
  * uint64 last_pointer_fetch;
  * PendingV1   = opaque recovery_key<V>; opaque id[16]; uint64 written_at;
  *               optional<LocatorV1> head; LocatorV1 blobs<V>;
  * CondemnedV1 = opaque recovery_key_sha256[32]; LocatorV1 blob; uint64 condemned_at;
  *               uint64 next_try; uint32 attempts;
+ * CondemnedV2 = CondemnedV1 fields; optional<opaque backup_id[16]> backup_id;
  * WriterSeenV1 = opaque writer[32]; opaque recovery_key_sha256[32]; uint64 first_seen;
  * LocatorV1   = opaque sha256[32]; uint64 size; opaque server<V>;
  * ```
@@ -70,13 +72,18 @@ data class BackupLedger(
         override fun hashCode() = id.hashCode()
     }
 
-    /** A blob to delete no sooner than [nextTry], given up a week after [condemnedAt]. */
+    /**
+     * A blob to delete no sooner than [nextTry], given up a week after [condemnedAt]. A pointer that
+     * lists [backupId] again takes it back (MDK `delete_condemned`), whether or not its head reads.
+     */
     data class Condemned(
         val recoveryKeySha256: HexKey,
         val blob: BlobLocator,
         val condemnedAt: Long,
         val nextTry: Long,
         val attempts: Int,
+        /** The backup the blob belongs to; null in a version 1 ledger, which did not record it. */
+        val backupId: HexKey? = null,
     )
 
     /** When this device first saw the account entry name [writer] for the key hashing to [recoveryKeySha256]. */
@@ -96,6 +103,7 @@ data class BackupLedger(
 
     override fun hashCode() = condemned.hashCode()
 
+    /** This ledger in the current layout, version [VERSION]. */
     fun encode(): ByteArray {
         val w = TlsWriter()
         w.putUint8(VERSION)
@@ -116,6 +124,7 @@ data class BackupLedger(
                         a.putUint64(it.condemnedAt)
                         a.putUint64(it.nextTry)
                         a.putUint32(it.attempts.toLong())
+                        optional(a, it.backupId) { id -> putBytes(id.hexToByteArray()) }
                     }
                 }.toByteArray(),
         )
@@ -129,7 +138,10 @@ data class BackupLedger(
     }
 
     companion object {
-        const val VERSION = 1
+        const val VERSION = 2
+
+        /** The first layout: condemned blobs name no backup. */
+        const val VERSION_1 = 1
 
         private fun <T> optional(
             w: TlsWriter,
@@ -167,7 +179,8 @@ data class BackupLedger(
 
         fun decode(bytes: ByteArray): BackupLedger {
             val r = TlsReader(bytes)
-            require(r.readUint8() == VERSION) { "unknown backup ledger version" }
+            val version = r.readUint8()
+            require(version == VERSION || version == VERSION_1) { "unknown backup ledger version" }
             val kept = readOptional(r) { readOpaqueVarInt() }
             val pending =
                 readOptional(r) {
@@ -181,7 +194,15 @@ data class BackupLedger(
                 }
             val condemned = ArrayList<Condemned>()
             TlsReader(r.readOpaqueVarInt()).let { a ->
-                while (a.hasRemaining) condemned.add(Condemned(a.readBytes(32).toHexKey(), readLocator(a), a.readUint64(), a.readUint64(), a.readUint32().toInt()))
+                while (a.hasRemaining) {
+                    val keySha = a.readBytes(32).toHexKey()
+                    val blob = readLocator(a)
+                    val condemnedAt = a.readUint64()
+                    val nextTry = a.readUint64()
+                    val attempts = a.readUint32().toInt()
+                    val backupId = if (version == VERSION_1) null else readOptional(a) { readBytes(BackupKeys.BACKUP_ID_BYTES).toHexKey() }
+                    condemned.add(Condemned(keySha, blob, condemnedAt, nextTry, attempts, backupId))
+                }
             }
             val seen = readOptional(r) { WriterSeen(readBytes(32).toHexKey(), readBytes(32).toHexKey(), readUint64()) }
             val lastFetch = r.readUint64()

@@ -515,6 +515,13 @@ uint64 written_at; optional<LocatorV1> head; LocatorV1 blobs<V>`, `CondemnedV1 =
 LocatorV1 blob; uint64 condemned_at; uint64 next_try; uint32 attempts`, `WriterSeenV1 = opaque writer[32]; opaque
 recovery_key_sha256[32]; uint64 first_seen`, `LocatorV1 = opaque sha256[32]; uint64 size; opaque server<V>`. No
 secrets, but it names the account's blobs: encrypt at rest (Amethyst keeps it in `DeviceGroupBlobs`, encrypted).
+Version 2 (written since the backup audit, version 1 still reads) adds `optional<opaque backup_id[16]>` to each
+condemned entry (`CondemnedV2`), so a blob is spared while a pointer lists its backup by id, whether or not the
+backup's head reads on that pass (MDK `delete_condemned`). The audit also brought the writer in line with MDK: it
+acts only on a pointer every relay served in full (`PointerFetch.Complete.everyRelay`), refuses a replacement dated
+more than five minutes ahead, writes an empty backup when there is nothing to back up, records each blob before it
+uploads when `BackupBlobs` names the server, and reads chats one at a time (`BackupHost.forEachBackupChat`). A
+restore skips a blob whose stretch a newer backup by the same writer already imported.
 
 **Not done:**
 

@@ -38,6 +38,17 @@ interface BackupBlobs {
     /** Uploads [bytes] to one Blossom server of the app's choosing; its base URL, or null when none took it. */
     suspend fun upload(bytes: ByteArray): String?
 
+    /**
+     * [upload], calling [before] with each server's base URL before it sends [bytes] there, so the
+     * writer records the blob where it may land before it lands (MDK `record_backup_run_blob`): a
+     * crash mid-upload then leaves a blob the next pass deletes, not one nothing names. The default
+     * cannot say where it uploads, so the writer records the blob once it has.
+     */
+    suspend fun upload(
+        bytes: ByteArray,
+        before: suspend (server: String) -> Unit,
+    ): String? = upload(bytes)
+
     /** The blob at [url], read up to [maxBytes]; null when it cannot be fetched now. */
     suspend fun fetch(
         url: String,
@@ -56,10 +67,16 @@ sealed class PointerFetch {
     /** No relay finished the fetch: this is not an empty pointer. */
     object Incomplete : PointerFetch()
 
-    /** At least one relay answered in full; [content] and [createdAt] are the standing version's, null for none. */
+    /**
+     * At least one relay answered in full; [content] and [createdAt] are the standing version's, null
+     * for none. [everyRelay] is true only when every relay asked answered in full: a restore may read
+     * a partial view, but the writer replaces the pointer, condemns and deletes only on a full one
+     * (MDK `read_backup_pointer`), since one relay's stale copy could drop a backup another holds.
+     */
     class Complete(
         val content: String?,
         val createdAt: Long?,
+        val everyRelay: Boolean = true,
     ) : PointerFetch()
 }
 
@@ -85,6 +102,18 @@ interface BackupHost {
 
     /** Every chat a backup holds, by MLS group id, with its history. */
     suspend fun backupChats(now: Long): List<Pair<HexKey, List<HistoryEvent>>>
+
+    /**
+     * [backupChats] one chat at a time, so a writer holds one chat's history at once: calls [each]
+     * with every chat and its history in turn, and stops once [each] returns false. A host that can
+     * load one chat's history alone overrides it; the default loads them all through [backupChats].
+     */
+    suspend fun forEachBackupChat(
+        now: Long,
+        each: suspend (chat: HexKey, history: List<HistoryEvent>) -> Boolean,
+    ) {
+        for ((chat, history) in backupChats(now)) if (!each(chat, history)) return
+    }
 
     /** The `read`, `pin`, `mute` and `archive` items this device holds (invitation decisions are left out). */
     suspend fun smallStateItems(): List<SmallStateItem>
@@ -140,11 +169,16 @@ sealed class BackupWriteOutcome {
 
     object NotWriter : BackupWriteOutcome()
 
-    /** The pointer fetch was incomplete, or the fetched pointer does not open: nothing written. */
+    /**
+     * The pointer fetch was incomplete (some relay asked did not answer in full), the fetched pointer
+     * does not open, or it is dated so far ahead that its replacement would be more than
+     * [BackupArchives.MAX_POINTER_FUTURE_SKEW_SECS] in the future: nothing written.
+     */
     object PointerUnavailable : BackupWriteOutcome()
 
     object NotDue : BackupWriteOutcome()
 
+    /** Not returned any more: a writer with nothing to back up writes an empty backup, as MDK does, so the pointer keeps advancing. */
     object NothingToBackUp : BackupWriteOutcome()
 
     /** A blob, the small state or the head did not upload, or was too long; the backup was abandoned. */
@@ -207,7 +241,15 @@ class MarmotBackups(
     @Volatile
     private var lastSeenBackupAt: Long? = null
 
-    private suspend fun ledger(): BackupLedger = ledgerStore.load() ?: BackupLedger()
+    /** The ledger, or a fresh one when the stored one does not read: a corrupt ledger must not stop backups for good. */
+    private suspend fun ledger(): BackupLedger =
+        try {
+            ledgerStore.load() ?: BackupLedger()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "the backup ledger does not read; starting over", e)
+            BackupLedger()
+        }
 
     /** Where backups stand now. */
     suspend fun state(): BackupState {
@@ -271,6 +313,8 @@ class MarmotBackups(
             if (!state.isWriter) return@withLock BackupWriteOutcome.NotWriter
             val address = BackupKeys.pointerAddress(key)
             val fetched = pointers.fetch(address) as? PointerFetch.Complete ?: return@withLock BackupWriteOutcome.PointerUnavailable
+            // A pointer rebuilt from a partial view could drop a backup only the silent relay holds.
+            if (!fetched.everyRelay) return@withLock BackupWriteOutcome.PointerUnavailable
             val pointer =
                 if (fetched.content == null) {
                     BackupPointer(key.version, emptyList())
@@ -280,6 +324,7 @@ class MarmotBackups(
             lastSeenBackupAt = pointer.backups.firstOrNull()?.writtenAt
             var listedCache: List<ListedBackup>? = null
             val listed: suspend () -> List<ListedBackup> = { listedCache ?: pointer.backups.map { ListedBackup(it, readIndex(it, key)) }.also { listedCache = it } }
+            val listedIds = pointer.backups.mapTo(HashSet()) { it.id }
             var ledger = ledger()
             ledger = ledger.copy(lastPointerFetch = now)
             val keySha = sha256(key.encoded).toHexKey()
@@ -298,26 +343,32 @@ class MarmotBackups(
                 pending = null
             }
             if (pending != null && (pending.head == null || now > pending.writtenAt + BackupArchives.ABANDON_AFTER_SECS)) {
-                ledger = condemn(ledger, keySha, pending.blobs + listOfNotNull(pending.head), now).copy(pending = null)
+                ledger = condemn(ledger, keySha, pending.id, pending.blobs + listOfNotNull(pending.head), now).copy(pending = null)
                 pending = null
+            }
+
+            if (pending == null) {
+                val newest = pointer.backups.firstOrNull()?.writtenAt
+                if (!force && newest != null && now < newest + BackupArchives.BACKUP_INTERVAL_SECS) {
+                    ledgerStore.save(deleteCondemned(ledger, listedIds, listed, now))
+                    return@withLock BackupWriteOutcome.NotDue
+                }
+            }
+
+            // The new pointer is dated after the standing one: refused when that is too far ahead (MDK `check_pointer_skew`).
+            val createdAt = maxOf(now, (fetched.createdAt ?: 0) + 1)
+            if (createdAt > now + BackupArchives.MAX_POINTER_FUTURE_SKEW_SECS) {
+                Log.w(TAG) { "the backup pointer is dated ${createdAt - now}s ahead; not replacing it" }
+                ledgerStore.save(deleteCondemned(ledger, listedIds, listed, now))
+                return@withLock BackupWriteOutcome.PointerUnavailable
             }
 
             val outcome: BackupWriteOutcome
             if (pending == null) {
-                val newest = pointer.backups.firstOrNull()?.writtenAt
-                if (!force && newest != null && now < newest + BackupArchives.BACKUP_INTERVAL_SECS) {
-                    ledgerStore.save(deleteCondemned(ledger, listed, now))
-                    return@withLock BackupWriteOutcome.NotDue
-                }
                 val built = build(key, state.writer ?: host.ownSlot(), now, ledger) { ledger = it }
                 if (built == null) {
-                    ledgerStore.save(deleteCondemned(ledger, listed, now))
+                    ledgerStore.save(deleteCondemned(ledger, listedIds, listed, now))
                     return@withLock BackupWriteOutcome.UploadFailed
-                }
-                if (built.index.chats.isEmpty() && built.index.smallState == null) {
-                    ledger = condemn(ledger, keySha, built.blobs, now).copy(pending = null)
-                    ledgerStore.save(deleteCondemned(ledger, listed, now))
-                    return@withLock BackupWriteOutcome.NothingToBackUp
                 }
                 pending = built.pending
                 ledger = ledger.copy(pending = pending)
@@ -336,16 +387,16 @@ class MarmotBackups(
             if (kept.none { it.entry.id == mine.id }) {
                 // Retention never drops the newest; a clock far behind the listed ones could.
                 Log.w(TAG) { "the new backup ${mine.id.take(8)} is older than what the pointer keeps; abandoned" }
-                ledger = condemn(ledger, keySha, pending.blobs + head, now).copy(pending = null)
-                ledgerStore.save(deleteCondemned(ledger, listed, now))
+                ledger = condemn(ledger, keySha, pending.id, pending.blobs + head, now).copy(pending = null)
+                ledgerStore.save(deleteCondemned(ledger, listedIds, listed, now))
                 return@withLock BackupWriteOutcome.UploadFailed
             }
-            ledger = condemn(ledger, keySha, dropped.flatMap { it.locators() }, now)
+            for (d in dropped) ledger = condemn(ledger, keySha, d.entry.id, d.locators(), now)
 
             // Step 5: still the writer under the same key?
             val again = state()
             if (again.recoveryKey != key || !again.isWriter) {
-                ledger = condemn(ledger, keySha, pending.blobs + head, now).copy(pending = null)
+                ledger = condemn(ledger, keySha, pending.id, pending.blobs + head, now).copy(pending = null)
                 ledgerStore.save(ledger)
                 return@withLock BackupWriteOutcome.NotWriter
             }
@@ -356,7 +407,6 @@ class MarmotBackups(
                 ledgerStore.save(ledger)
                 return@withLock BackupWriteOutcome.UploadFailed
             }
-            val createdAt = maxOf(now, (fetched.createdAt ?: 0) + 1)
             val accepted =
                 try {
                     pointers.publish(address, content, createdAt)
@@ -373,7 +423,7 @@ class MarmotBackups(
             }
             lastSeenBackupAt = kept.first().entry.writtenAt
             ledger = ledger.copy(pending = null)
-            ledgerStore.save(deleteCondemned(ledger, { kept }, now))
+            ledgerStore.save(deleteCondemned(ledger, kept.mapTo(HashSet()) { it.entry.id }, { kept }, now))
             outcome
         }
 
@@ -383,7 +433,12 @@ class MarmotBackups(
         val blobs: List<BlobLocator>,
     )
 
-    /** Step 2: every bundle blob, the small-state blob, then the head, each recorded as it uploads. */
+    /**
+     * Step 2: every bundle blob, the small-state blob, then the head, each recorded before it uploads
+     * where [BackupBlobs] says where it sends it, else as it lands. Chats are read one at a time and
+     * only their newest [maxBundlesPerChat] bundles are encoded, one at a time. A backup with no chat
+     * and no small state is still written: its head lists nothing, and the pointer still advances.
+     */
     private suspend fun build(
         key: RecoveryPublicKey,
         writer: HexKey,
@@ -392,45 +447,61 @@ class MarmotBackups(
         persist: (BackupLedger) -> Unit,
     ): Built? {
         val id = RandomInstance.bytes(BackupKeys.BACKUP_ID_BYTES)
+        val idHex = id.toHexKey()
         val archiveKey = RandomInstance.bytes(BackupKeys.ARCHIVE_KEY_BYTES)
         val keys = BackupKeys(key.version, archiveKey)
         var ledger = start
+        // Every place a blob may be: recorded before each upload when the app says where, so an abandoned backup deletes it.
+        val recorded = ArrayList<BlobLocator>()
         val uploaded = ArrayList<BlobLocator>()
         val keySha = sha256(key.encoded).toHexKey()
+
+        suspend fun record(locator: BlobLocator) {
+            if (locator in recorded) return
+            recorded.add(locator)
+            ledger = ledger.copy(pending = BackupLedger.Pending(key.encoded, idHex, now, null, recorded.toList()))
+            ledgerStore.save(ledger)
+        }
 
         suspend fun upload(bytes: ByteArray): BlobLocator? {
             val server =
                 try {
-                    blobs.upload(bytes)
+                    blobs.upload(bytes) { target -> BackupArchives.normalizeServer(target)?.let { record(BlobLocator.of(bytes, it)) } }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Log.w(TAG, "a backup blob did not upload", e)
                     null
                 }
             val locator = server?.let { BackupArchives.normalizeServer(it) }?.let { BlobLocator.of(bytes, it) }?.takeIf { it.isWellFormed() } ?: return null
+            record(locator)
             uploaded.add(locator)
-            ledger = ledger.copy(pending = BackupLedger.Pending(key.encoded, id.toHexKey(), now, null, uploaded.toList()))
-            ledgerStore.save(ledger)
             return locator
         }
 
         try {
             val chats = ArrayList<IndexChat>()
             var n = 0
-            for ((chat, events) in host.backupChats(now)) {
-                val bundles = HistoryBundles.splitBundles(chat, events, HistoryBundles.MAX_BYTES).takeLast(maxBundlesPerChat)
-                if (bundles.isEmpty()) continue
+            var failed = false
+            host.forEachBackupChat(now) { chat, events ->
+                val stretches = HistoryBundles.splitStretches(chat, events, HistoryBundles.MAX_BYTES).takeLast(maxBundlesPerChat)
+                if (stretches.isEmpty()) return@forEachBackupChat true
                 val indexBlobs = ArrayList<IndexBlob>()
-                for (b in bundles) {
-                    val sealed = BackupArchives.sealBundle(keys, n++, b.plaintext)
-                    val locator = upload(sealed) ?: return abandoned(ledger, keySha, uploaded, now, persist)
+                for (b in stretches) {
+                    val sealed = BackupArchives.sealBundle(keys, n++, b.plaintext())
+                    val locator = upload(sealed)
+                    if (locator == null) {
+                        failed = true
+                        return@forEachBackupChat false
+                    }
                     indexBlobs.add(IndexBlob(b.from, b.to, IndexBlob.expiresOf(b.events), locator))
                 }
                 chats.add(IndexChat(chat, indexBlobs))
+                true
             }
+            if (failed) return abandoned(ledger, keySha, idHex, recorded, now, persist)
             val smallState =
                 BackupArchives.sealSmallState(keys, host.smallStateItems())?.let { sealed ->
-                    upload(sealed) ?: return abandoned(ledger, keySha, uploaded, now, persist)
+                    upload(sealed) ?: return abandoned(ledger, keySha, idHex, recorded, now, persist)
                 }
             // `lineage`: the ReInits whose groups are both among the chats backed up (MDK `backup_lineage`).
             val held = chats.mapTo(HashSet()) { it.chat }
@@ -441,13 +512,9 @@ class MarmotBackups(
                     .takeIf { ReInitLink.formChains(it) }
                     .orEmpty()
             val index = BackupIndex(now, writer, smallState, chats, lineage)
-            if (chats.isEmpty() && smallState == null) {
-                persist(ledger)
-                return Built(BackupLedger.Pending(key.encoded, id.toHexKey(), now, null, uploaded), index, uploaded)
-            }
-            val head = BackupHead.seal(id, archiveKey, key, index) ?: return abandoned(ledger, keySha, uploaded, now, persist)
-            val headLocator = upload(head.encode())?.takeIf { it.size <= BackupArchives.MAX_HEAD_BYTES } ?: return abandoned(ledger, keySha, uploaded, now, persist)
-            val pending = BackupLedger.Pending(key.encoded, id.toHexKey(), now, headLocator, uploaded.toList())
+            val head = BackupHead.seal(id, archiveKey, key, index) ?: return abandoned(ledger, keySha, idHex, recorded, now, persist)
+            val headLocator = upload(head.encode())?.takeIf { it.size <= BackupArchives.MAX_HEAD_BYTES } ?: return abandoned(ledger, keySha, idHex, recorded, now, persist)
+            val pending = BackupLedger.Pending(key.encoded, idHex, now, headLocator, recorded.filter { it != headLocator })
             persist(ledger)
             return Built(pending, index, uploaded.filter { it != headLocator })
         } finally {
@@ -459,11 +526,12 @@ class MarmotBackups(
     private suspend fun abandoned(
         ledger: BackupLedger,
         keySha: HexKey,
+        backupId: HexKey,
         uploaded: List<BlobLocator>,
         now: Long,
         persist: (BackupLedger) -> Unit,
     ): Built? {
-        val l = condemn(ledger, keySha, uploaded, now).copy(pending = null)
+        val l = condemn(ledger, keySha, backupId, uploaded, now).copy(pending = null)
         ledgerStore.save(l)
         persist(l)
         return null
@@ -487,38 +555,54 @@ class MarmotBackups(
             null
         }
 
+    /** Condemns [locators], the blobs of backup [backupId], to be deleted an hour from [now]. */
     private fun condemn(
         ledger: BackupLedger,
         keySha: HexKey,
+        backupId: HexKey,
         locators: List<BlobLocator>,
         now: Long,
     ): BackupLedger {
         val held = ledger.condemned.map { it.blob }.toSet()
-        val added = locators.distinct().filter { it !in held }.map { BackupLedger.Condemned(keySha, it, now, now + BackupArchives.DELETE_DELAY_SECS, 0) }
+        val added = locators.distinct().filter { it !in held }.map { BackupLedger.Condemned(keySha, it, now, now + BackupArchives.DELETE_DELAY_SECS, 0, backupId) }
         return ledger.copy(condemned = ledger.condemned + added)
     }
 
     /**
-     * `Deleting`: each condemned blob an hour old or more that no backup [listed] (the pointer fetched
-     * in full, or the one just accepted) holds, with a longer wait after each failure, given up a week after condemning.
+     * `Deleting`: each condemned blob an hour old or more whose backup no pointer fetched in full (or
+     * the one just accepted) lists by id, [listedIds], with a longer wait after each failure, given
+     * up a week after condemning. A listed backup takes its blobs back whether or not its head read
+     * on this pass (MDK `delete_condemned`). A blob a version 1 ledger condemned names no backup: it
+     * is spared when a [listed] backup's index names it, and waits while a listed head does not read.
      */
     private suspend fun deleteCondemned(
         ledger: BackupLedger,
+        listedIds: Set<HexKey>,
         listed: suspend () -> List<ListedBackup>,
         now: Long,
     ): BackupLedger {
         if (ledger.condemned.none { now >= it.nextTry }) return ledger
-        val protected = listed().flatMap { it.locators() }.toSet()
+        val legacy = if (ledger.condemned.any { it.backupId == null && now >= it.nextTry }) listed() else emptyList()
+        val legacyProtected = legacy.flatMap { it.locators() }.toSet()
+        val legacyUnread = legacy.any { it.index == null }
         val pendingBlobs = (ledger.pending?.blobs.orEmpty() + listOfNotNull(ledger.pending?.head)).toSet()
         val left = ArrayList<BackupLedger.Condemned>()
         for (c in ledger.condemned) {
             when {
                 // A blob of a listed backup (one another writer kept) is no longer condemned.
-                c.blob in protected || c.blob in pendingBlobs -> {}
+                c.backupId != null && c.backupId in listedIds -> {}
+
+                c.backupId == null && c.blob in legacyProtected -> {}
+
+                c.blob in pendingBlobs -> {}
 
                 now > c.condemnedAt + BackupArchives.DELETE_GIVE_UP_SECS -> {}
 
                 now < c.nextTry -> {
+                    left.add(c)
+                }
+
+                c.backupId == null && legacyUnread -> {
                     left.add(c)
                 }
 
@@ -566,7 +650,8 @@ class MarmotBackups(
                 return@withLock null
             }
             if (now < ledger.lastPointerFetch + BackupArchives.BACKUP_INTERVAL_SECS) return@withLock null
-            val fetched = pointers.fetch(BackupKeys.pointerAddress(key)) as? PointerFetch.Complete ?: return@withLock null
+            // Only a view of every relay can show the writer quiet: one relay's stale copy would not.
+            val fetched = (pointers.fetch(BackupKeys.pointerAddress(key)) as? PointerFetch.Complete)?.takeIf { it.everyRelay } ?: return@withLock null
             ledger = ledger.copy(lastPointerFetch = now)
             ledgerStore.save(ledger)
             val newest =
@@ -588,7 +673,8 @@ class MarmotBackups(
      * the history of every chat this device belongs to through its own leaf, and of every chat an
      * MLS `ReInit` replaced with one it belongs to, through the `ReInit`s this device holds and then
      * the index's `lineage` (MDK `accept_restore_head`). A blob whose every event expired by [now] is
-     * not fetched. Small state is not applied, as in MDK 0.24.0, whose restore leaves the optional
+     * not fetched, nor is one whose whole stretch a newer backup by the same writer already imported
+     * (daily backups repeat most of their history). Small state is not applied, as in MDK 0.24.0, whose restore leaves the optional
      * small-state blob unused: the archive's preferences are older than this device's, which the
      * account-sync small-state merge, not a restore, keeps. Nothing is marked read; the words and
      * every key they open are wiped before it returns. [progress] hears each blob as it is done.
@@ -605,7 +691,7 @@ class MarmotBackups(
             val pointer = fetched.content?.let { BackupPointer.open(it, key) } ?: return BackupRestoreOutcome.NoBackup
             if (pointer.backups.isEmpty()) return BackupRestoreOutcome.NoBackup
             var read = 0
-            var imported = 0
+            var importedBlobs = 0
             var failed = 0
             val restored = HashSet<HexKey>()
             val skipped = HashSet<HexKey>()
@@ -623,6 +709,8 @@ class MarmotBackups(
                 val total = opened.sumOf { it.first.numbered().size }
                 var done = 0
                 val heldLinks = host.reInitLinks()
+                // What newer backups of the same writer already imported, per chat: an older one's blob inside it is not fetched again.
+                val imported = HashMap<Pair<HexKey, HexKey>, MutableList<ImportedStretch>>()
                 for ((index, keys) in opened) {
                     // A group this device already linked restores through its own link, whatever the index says.
                     val links = heldLinks + index.lineage.filter { link -> heldLinks.none { it.predecessor == link.predecessor } }
@@ -647,14 +735,21 @@ class MarmotBackups(
                             progress(done, total)
                             continue
                         }
+                        val stretches = imported.getOrPut(index.writer to chat.chat) { ArrayList() }
+                        if (ImportedStretch.covers(stretches, blob.from, blob.to)) {
+                            restored.add(chat.chat)
+                            progress(done, total)
+                            continue
+                        }
                         val (into, lineage) = target
                         val bytes = fetchBlob(blob.locator)
                         val bundle = bytes?.let { BackupArchives.openBundle(keys, n, chat, blob, it, now) }
                         if (bundle == null) {
                             failed++
                         } else if (host.importBundle(into, bundle, lineage)) {
-                            imported++
+                            importedBlobs++
                             restored.add(chat.chat)
+                            stretches.add(ImportedStretch(bundle.from, bundle.to, bundle.events.firstOrNull()?.position == bundle.from))
                         } else if (!host.belongsTo(into)) {
                             skipped.add(chat.chat)
                         } else {
@@ -666,9 +761,44 @@ class MarmotBackups(
             } finally {
                 opened.forEach { it.second.wipe() }
             }
-            return BackupRestoreOutcome.Restored(pointer.backups.size, read, restored.size, (skipped - restored).size, imported, failed)
+            return BackupRestoreOutcome.Restored(pointer.backups.size, read, restored.size, (skipped - restored).size, importedBlobs, failed)
         } finally {
             pair.wipe()
+        }
+    }
+
+    /**
+     * A stretch of a chat a restore imported from one backup. A bundle holds every event its writer
+     * had after [from] up to [to], and [from] itself when [fromIncluded] (its first event is there).
+     */
+    private class ImportedStretch(
+        val from: HistoryPosition,
+        val to: HistoryPosition,
+        val fromIncluded: Boolean,
+    ) {
+        companion object {
+            /** Whether [held], joined where one starts at or before another's end, hold all of [from]..[to]. */
+            fun covers(
+                held: List<ImportedStretch>,
+                from: HistoryPosition,
+                to: HistoryPosition,
+            ): Boolean {
+                var start: ImportedStretch? = null
+                var end: HistoryPosition? = null
+
+                fun spans() = start.let { s -> s != null && (s.from < from || (s.from == from && s.fromIncluded)) && to <= end!! }
+                for (h in held.sortedWith(compareBy<ImportedStretch> { it.from }.thenBy { !it.fromIncluded })) {
+                    val e = end
+                    if (e != null && h.from <= e) {
+                        if (h.to > e) end = h.to
+                    } else {
+                        if (spans()) return true
+                        start = h
+                        end = h.to
+                    }
+                }
+                return spans()
+            }
         }
     }
 
