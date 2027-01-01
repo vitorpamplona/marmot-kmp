@@ -910,6 +910,13 @@ class MarmotInboundProcessor(
     }
 
     /**
+     * Collapse [groupId]'s convergence window to its current state and persist it
+     * ([MarmotConvergenceEngine.collapseWindow]): for an erased ReInit predecessor, whose older
+     * snapshots still carry the resumption PSKs its MLS state no longer holds.
+     */
+    suspend fun collapseConvergenceWindow(groupId: HexKey): Boolean = withIngestLock(groupId) { convergence.collapseWindow(groupId) }
+
+    /**
      * Record a commit WE authored and already applied locally.
      *
      * Convergence has to see our own commits or it cannot resolve a fork we are

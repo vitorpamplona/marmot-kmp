@@ -141,6 +141,7 @@ enum class ReInitSuccessorStatus {
  * the user dismisses the "successor not received" notice ([successorStatus]): its unused offers
  * are wiped, its resumption PSKs are wiped from its MLS state and the wiped state saved
  * ([MlsGroupManager.wipeResumptionPsks][com.vitorpamplona.marmot.groups.MlsGroupManager.wipeResumptionPsks]),
+ * its convergence window collapses to that wiped state,
  * and the mark refuses every later ReInit Welcome into it (see [ReInitPredecessor.erased]).
  *
  * Kinds 462 and 463 go through a durable outbox kept in [store]: a crash or an offline relay
@@ -1449,8 +1450,9 @@ class MarmotGroupReInit internal constructor(
                 p.filter { !it.erased && now >= it.abandonmentDeadline }.map { it.nostrGroupId } to p.filter { it.erased }.map { it.nostrGroupId }
             }
         lapsed.forEach { erase(it) }
-        // A crash between an erase's mark and its wipe left the PSK behind: wipe it now.
-        erased.filter { m.groupManager.getGroup(it)?.resumptionPskWiped == false }.forEach { wipeResumptionPsk(it) }
+        // A crash between an erase's mark and its wipe left the PSK behind, in the group's state or
+        // its convergence window: wipe it now. A window already collapsed is not written again.
+        erased.filter { m.groupManager.getGroup(it) != null }.forEach { wipeResumptionPsk(it) }
         // Only where a retry can decide: the predecessor settled its ReInit, or is gone. One still
         // waiting for its commit is left alone until [onSettled].
         mutex
@@ -1461,12 +1463,15 @@ class MarmotGroupReInit internal constructor(
 
     /**
      * MDK's `resumption_psk_erased`, for real: wipes [nostrGroupId]'s resumption PSKs from its MLS
-     * state and saves it. Called after the erased mark is saved, outside [mutex]; a failure is
-     * logged and the next [advance] sweep retries it.
+     * state and saves it, then collapses its convergence window to that wiped state, since the
+     * window's older snapshots still carry them and a frozen predecessor selects no branch. Called
+     * after the erased mark is saved, outside [mutex]; a failure is logged and the next [advance]
+     * sweep retries it. Both steps skip a group already done.
      */
     private suspend fun wipeResumptionPsk(nostrGroupId: HexKey) {
         try {
             m.groupManager.wipeResumptionPsks(nostrGroupId)
+            m.inboundProcessor.collapseConvergenceWindow(nostrGroupId)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Could not wipe the resumption PSKs of ${nostrGroupId.take(8)}…", e)

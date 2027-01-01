@@ -254,8 +254,9 @@ class GroupReInitFlowTest {
 
     /**
      * Finding 6: an erased predecessor's resumption PSKs are gone from its MLS state in memory and
-     * in the stored copy, whichever way it was erased: the admin finishing Phase 2, a member
-     * joining the successor, or a member dismissing the "successor not received" notice.
+     * in the stored copy, its convergence window included, whichever way it was erased: the admin
+     * finishing Phase 2, a member joining the successor, or a member dismissing the "successor not
+     * received" notice.
      */
     @Test
     fun anErasedPredecessorKeepsNoResumptionPskInItsStoredState() =
@@ -284,6 +285,11 @@ class GroupReInitFlowTest {
                     assertTrue(state.resumptionPsks.isNotEmpty())
                     listOf(state.epochSecrets.resumptionPsk) + state.resumptionPsks.values + state.retainedEpochs.map { it.resumptionPsk }.filter { it.isNotEmpty() }
                 }
+            // Convergence's retained window holds snapshots of older epochs, PSKs and all.
+            for (m in members) {
+                val window = assertNotNull(m.stateStore.loadConvergenceWindow(g))
+                assertTrue(secrets.getValue(m).any { window.containsRun(it) }, "the window should start out holding a resumption PSK")
+            }
 
             // Alice erases on finishing Phase 2, Bob on joining, Carol on dismissing the notice.
             val successor = assertNotNull(alice.manager.reInit.completeUpgrade(g))
@@ -308,6 +314,10 @@ class GroupReInitFlowTest {
                 assertTrue(state.resumptionPsks.isEmpty())
                 assertTrue(state.retainedEpochs.all { it.resumptionPsk.isEmpty() })
                 for (secret in secrets.getValue(m)) assertFalse(stored.containsRun(secret), "a resumption PSK is still stored")
+                // Nor does its convergence window: a frozen predecessor selects no branch, so the
+                // window is down to the wiped state.
+                val window = assertNotNull(m.stateStore.loadConvergenceWindow(g))
+                for (secret in secrets.getValue(m)) assertFalse(window.containsRun(secret), "a resumption PSK is still in the convergence window")
                 // Still a loadable, frozen predecessor.
                 val restored = MlsGroup.restore(state)
                 assertTrue(restored.reInitPending != null)
