@@ -24,6 +24,7 @@ import com.vitorpamplona.crypto.curve25519.Ed25519
 import com.vitorpamplona.crypto.mldsa.MlDsa44
 import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.WelcomeDelivery
 import com.vitorpamplona.marmot.WelcomeResult
@@ -1800,6 +1801,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (keptDeliveries.isNotEmpty()) importKeptHistoryLocked(now)
             retryStashedSiblingWelcomes(now)
         }
+        joinTreeWelcomes()
     }
 
     private suspend fun recordEpochClaims() {
@@ -2276,6 +2278,7 @@ class MarmotDeviceGroupManager internal constructor(
                 else -> {}
             }
         }
+        joinTreeWelcomes()
     }
 
     // ---- heartbeats ----------------------------------------------------------------------------------
@@ -3314,11 +3317,20 @@ class MarmotDeviceGroupManager internal constructor(
         sender: HexKey,
         sw: SiblingWelcome,
         content: String,
+        fetchedTree: MarmotInboundProcessor.ReferencedTree? = null,
     ): Boolean {
         val m = manager ?: return true
         val issued = keyPackages().issued.firstOrNull { it.ref == sw.keyPackageRef && it.toSlot == sender } ?: return true
+        // A version 4 Welcome's tree is fetched from Blossom: never under [lock], where a slow server
+        // would stall every device-group operation. It is fetched by [joinTreeWelcomes] once the
+        // lock is released, and joined under it again; held meanwhile, so not done with.
+        if (sw.ratchetTree != null && fetchedTree == null) {
+            if (sw.keyPackageRef != treeJoinFetching) treeJoinsOwed[sw.keyPackageRef] = TreeJoin(sender, sw, content)
+            return false
+        }
         val bundle = KeyPackageBundleCodec.decode(issued.bundle)
-        return when (val result = m.joinSiblingWelcome(sw.welcome, bundle, sw.ratchetTree)) {
+        val joined = if (fetchedTree != null) m.joinSiblingWelcome(sw.welcome, bundle, fetchedTree) else m.joinSiblingWelcome(sw.welcome, bundle, sw.ratchetTree)
+        return when (val result = joined) {
             is WelcomeResult.Joined -> {
                 keyPackageStore.save(keyPackages().let { it.copy(issued = it.issued.filterNot { i -> i.ref == issued.ref }) })
                 saveMembership { mm -> mm.copy(stashed = mm.stashed.filterNot { it.keyPackageRef == sw.keyPackageRef }) }
@@ -3347,6 +3359,57 @@ class MarmotDeviceGroupManager internal constructor(
                 Log.w(TAG) { "sibling Welcome from ${sender.take(8)} did not join: $result" }
                 true
             }
+        }
+    }
+
+    /** A version 4 sibling Welcome waiting for its ratchet tree to be fetched outside [lock]. */
+    private class TreeJoin(
+        val sender: HexKey,
+        val welcome: SiblingWelcome,
+        val content: String,
+    )
+
+    /** Version 4 sibling Welcomes to fetch the trees of, by KeyPackageRef. Changed under [lock] only. */
+    private val treeJoinsOwed = LinkedHashMap<HexKey, TreeJoin>()
+
+    /** One [joinTreeWelcomes] pass at a time. */
+    private val treeJoinLock = Mutex()
+
+    /** The KeyPackageRef whose tree [joinTreeWelcomes] is fetching now, which no held copy queues again. */
+    @Volatile
+    private var treeJoinFetching: HexKey? = null
+
+    /**
+     * Fetches the ratchet tree of each version 4 sibling Welcome [joinSiblingWelcome] left owed,
+     * without [lock], then joins it under the lock, if its KeyPackage is still issued. Runs after
+     * [onAppEvent] and [refresh] release the lock; a pass already running takes the new ones too.
+     */
+    private suspend fun joinTreeWelcomes() {
+        val m = manager ?: return
+        if (!treeJoinLock.tryLock()) return
+        try {
+            while (true) {
+                val next =
+                    lock.withLock {
+                        treeJoinsOwed.entries
+                            .firstOrNull()
+                            ?.also {
+                                treeJoinsOwed.remove(it.key)
+                                treeJoinFetching = it.key
+                            }?.value
+                    } ?: return
+                val sw = next.welcome
+                val issued = keyPackages().issued.firstOrNull { it.ref == sw.keyPackageRef && it.toSlot == next.sender } ?: continue
+                val tree = m.fetchSiblingWelcomeTree(sw.welcome, KeyPackageBundleCodec.decode(issued.bundle), sw.ratchetTree)
+                withOutboxNotifyLock {
+                    treeJoinFetching = null
+                    val done = joinSiblingWelcome(next.sender, sw, next.content, tree)
+                    if (done) saveMembership { mm -> mm.copy(stashed = mm.stashed.filterNot { it.keyPackageRef == sw.keyPackageRef }) }
+                }
+            }
+        } finally {
+            treeJoinFetching = null
+            treeJoinLock.unlock()
         }
     }
 

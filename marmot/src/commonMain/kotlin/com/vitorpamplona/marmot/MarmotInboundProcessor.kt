@@ -809,10 +809,26 @@ class MarmotInboundProcessor(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
         reference: RatchetTreeReference?,
+    ): WelcomeResult {
+        val tree =
+            try {
+                referencedRatchetTree(reference, welcomeBytes, bundle)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                return WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+            }
+        return joinWithBundle(welcomeBytes, bundle, tree)
+    }
+
+    /** [joinWithBundle] with the out-of-band tree already fetched ([referencedRatchetTree]). */
+    internal suspend fun joinWithBundle(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        tree: ReferencedTree,
     ): WelcomeResult =
         try {
             val ratchetTree =
-                when (val tree = referencedRatchetTree(reference, welcomeBytes, bundle)) {
+                when (tree) {
                     is ReferencedTree.Inline -> null
                     is ReferencedTree.Fetched -> tree.bytes
                     is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)

@@ -1836,8 +1836,26 @@ class MarmotManager(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
         ratchetTree: RatchetTreeReference?,
-    ): WelcomeResult {
-        val result = inboundProcessor.joinWithBundle(welcomeBytes, bundle, ratchetTree)
+    ): WelcomeResult = joinedSiblingWelcome(inboundProcessor.joinWithBundle(welcomeBytes, bundle, ratchetTree))
+
+    /**
+     * The network half of a `SiblingWelcomeV4` join, for a caller that must not hold a lock across
+     * it: the tree [reference] names, fetched and opened ([MarmotInboundProcessor.referencedRatchetTree]).
+     */
+    internal suspend fun fetchSiblingWelcomeTree(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        reference: RatchetTreeReference?,
+    ): MarmotInboundProcessor.ReferencedTree = inboundProcessor.referencedRatchetTree(reference, welcomeBytes, bundle)
+
+    /** [joinSiblingWelcome] with the tree [fetchSiblingWelcomeTree] already brought. */
+    internal suspend fun joinSiblingWelcome(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        tree: MarmotInboundProcessor.ReferencedTree,
+    ): WelcomeResult = joinedSiblingWelcome(inboundProcessor.joinWithBundle(welcomeBytes, bundle, tree))
+
+    private suspend fun joinedSiblingWelcome(result: WelcomeResult): WelcomeResult {
         if (result is WelcomeResult.Joined) {
             desync.seed(result.nostrGroupId, TimeUtils.now())
             publishGate.clearGate(result.nostrGroupId)

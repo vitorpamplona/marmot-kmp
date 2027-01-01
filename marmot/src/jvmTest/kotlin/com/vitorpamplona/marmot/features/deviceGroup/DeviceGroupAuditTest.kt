@@ -34,6 +34,9 @@ import com.vitorpamplona.marmot.client.ingest
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -48,6 +51,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
@@ -101,6 +105,34 @@ class DeviceGroupAuditTest {
         }
     }
 
+    /** A Blossom stand-in whose fetches can be held at [holdFetches]. */
+    private class HeldBlobs : RatchetTreeBlobs {
+        val stored = HashMap<String, ByteArray>()
+        var holdFetches: CompletableDeferred<Unit>? = null
+        val fetchEntered = CompletableDeferred<Unit>()
+
+        override suspend fun upload(
+            blob: ByteArray,
+            preferredServers: List<String>,
+        ): List<String> {
+            stored["$ROOT/${RatchetTreeBlob.hashOf(blob)}"] = blob
+            return listOf("$ROOT/")
+        }
+
+        override suspend fun fetch(
+            url: String,
+            maxBytes: Long,
+        ): ByteArray? {
+            fetchEntered.complete(Unit)
+            holdFetches?.await()
+            return stored[url]?.takeIf { it.size <= maxBytes }
+        }
+
+        companion object {
+            const val ROOT = "https://blobs.invalid"
+        }
+    }
+
     private class Stores(
         val keys: KeyPair,
     ) {
@@ -138,6 +170,12 @@ class DeviceGroupAuditTest {
                     },
             )
         val groups get() = manager.deviceGroups!!
+
+        /** Lets this device send and join ratchet trees by reference through [blobs]. */
+        fun useBlobs(blobs: RatchetTreeBlobs) {
+            manager.ratchetTreeBlobs = blobs
+            manager.ratchetTreeSendPolicy = RatchetTreeSendPolicy.WHEN_SUPPORTED
+        }
 
         suspend fun slot(): String = manager.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
 
@@ -460,5 +498,43 @@ class DeviceGroupAuditTest {
             assertEquals(now + 420 + KeyPackageUtils.MAX_FUTURE_SKEW_SECONDS, later.event.createdAt)
             a.groups.removedSlotDeleted(b.slot(), now + 421)
             assertTrue(a.groups.removedSlotDeletionsDue(now + 10_000).isEmpty())
+        }
+
+    // ---- 2. a version 4 sibling Welcome's tree is fetched without holding the manager's lock -------
+
+    @Test
+    fun aSlowTreeFetchDoesNotStallTheDeviceGroup() =
+        runBlocking<Unit> {
+            val blobs = HeldBlobs()
+            val keys = KeyPair()
+            val a = Device(keys).also { it.useBlobs(blobs) }
+            val b = Device(Stores(keys)).also { it.useBlobs(blobs) }
+            a.groups.start()
+            b.groups.start()
+            val linked = pair(a, b)
+            val add = a.groups.approve(linked.link, Base64.decode(linked.keyPackage.content), b.slot(), "B", now)
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(assertNotNull(a.groups.applyStaged(add).welcome).giftWrapEvent))
+            a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
+            val c = Device(KeyPair(), deviceGroups = false).also { it.useBlobs(blobs) }
+            a.ingest(b.groups.topUpSiblings(now))
+            val chat = "f2".repeat(32)
+            val created = a.groups.createChat(chat, relays, null, listOf(invite(c)), now)
+            val repair =
+                a.stores.privateKeyPackages
+                    .load()!!
+                    .repairs
+                    .single()
+            assertEquals(4, SiblingWelcome.parse(repair.content)?.version, "the tree went by reference")
+            val hold = CompletableDeferred<Unit>()
+            blobs.holdFetches = hold
+            coroutineScope {
+                val joining = launch { b.ingest(created.deviceGroupEvents) }
+                blobs.fetchEntered.await()
+                // The Blossom server takes its time: the device group still answers meanwhile.
+                withTimeout(10_000) { b.groups.peekOutbox() }
+                hold.complete(Unit)
+                joining.join()
+            }
+            assertTrue(b.manager.groupManager.isMember(chat))
         }
 }
