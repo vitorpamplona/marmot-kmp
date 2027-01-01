@@ -1663,9 +1663,13 @@ class MarmotDeviceGroupManager internal constructor(
             val entry = checkNotNull(roster()?.device(ownSlot)) { "The roster does not list this device" }
             check(entry.tagSignatureKey != null && ownLeafTagged()) { "A device whose link is not made signs out on its own" }
             check(hasActiveSibling()) { "With no other active or inactive device, this device signs out on its own" }
-            signingOut = true
-            return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(status = DeviceStatusV1.LEAVING))))
+            // Signing out counts from the publication of this Commit ([applyStaged]), not from staging it:
+            // one that is never published, or that no relay confirms, leaves this device as it was.
+            return@withLock stageRosterUpdate(emptyList(), listOf(RosterOperationV1.SetDevice(entry.copy(status = DeviceStatusV1.LEAVING)))).also { signOutStagings.add(it) }
         }
+
+    /** The `leaving` Commits [stageSignOut] staged and [applyStaged] has not taken yet (by identity). */
+    private val signOutStagings = HashSet<Staged>()
 
     /** Siblings the roster lists as `leaving` with their key: each is removed as if the user decided to. */
     suspend fun pendingDepartures(): List<HexKey> {
@@ -1708,8 +1712,12 @@ class MarmotDeviceGroupManager internal constructor(
             }
 
             else -> {
+                val signOut = signOutStagings.remove(staged)
+                // Set before the publication, so a removal that follows it at once does not unlink.
+                if (signOut) leavingPublished = true
                 event = m.publishDeviceGroupCommit(staged.nostrGroupId, staged.staged)
                 canonical = event != null
+                if (signOut && !canonical) leavingPublished = false
             }
         }
         val welcome =
@@ -2086,7 +2094,9 @@ class MarmotDeviceGroupManager internal constructor(
             saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
             keyPackageStore.save(PrivateKeyPackages())
             resetLifecycle()
-            signingOut = false
+            signOutBegun = false
+            leavingPublished = false
+            signOutStagings.clear()
             founding = null
             unqueuedKeyPackages.clear()
             claims.clear()
@@ -5879,12 +5889,21 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun lifecycleRecord(): DeviceGroupLifecycle = lifecycleLock.withLock { lifecycle() }
 
     /**
-     * This device started signing out ([stageSignOut], [beginSignOut]): a removal that reaches it now
-     * does not unlink it (`Removed while signing out`). Memory only, as MDK's `SigningOut` mark: the
-     * sign-out deletes the account's state before a restart could need it.
+     * This device started signing out ([beginSignOut], or [applyStaged] publishing the `leaving` Commit
+     * of [stageSignOut], until a relay refused it): a removal that reaches it now does not unlink it
+     * (`Removed while signing out`). A `leaving` Commit only staged, or one no relay confirmed, marks
+     * nothing. Memory only, as MDK's `SigningOut` mark: the sign-out deletes the account's state
+     * before a restart could need it.
      */
+    private val signingOut: Boolean get() = signOutBegun || leavingPublished
+
+    /** [beginSignOut] was called. */
     @Volatile
-    private var signingOut = false
+    private var signOutBegun = false
+
+    /** The `leaving` Commit of [stageSignOut] is being published, or was confirmed. */
+    @Volatile
+    private var leavingPublished = false
 
     /**
      * `On the removed device`: the device group removed this device, and it acts for the account no
@@ -5914,7 +5933,7 @@ class MarmotDeviceGroupManager internal constructor(
 
     /** The sign-out started, whichever route it takes: a removal from now on does not unlink this device. */
     fun beginSignOut() {
-        signingOut = true
+        signOutBegun = true
     }
 
     /** Whether the roster lists a device other than this one as `active` or `inactive`. */

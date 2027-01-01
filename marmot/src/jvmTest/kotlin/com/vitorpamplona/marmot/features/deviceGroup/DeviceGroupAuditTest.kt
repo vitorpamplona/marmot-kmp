@@ -282,4 +282,32 @@ class DeviceGroupAuditTest {
                 a.groups.accountDevicesActivationsDue(start + MarmotDeviceGroupManager.MIGRATION_DELAY_MAX_SECS)
             }
         }
+
+    // ---- 9. a sign-out that never went out does not keep a later removal from unlinking -----------
+
+    @Test
+    fun aLeavingCommitNoRelayTookDoesNotKeepARemovalFromUnlinking() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val deviceGroup = assertNotNull(b.groups.deviceGroupNostrId())
+            b.relayAnswer = { false }
+            assertNull(b.groups.applyStaged(b.groups.stageSignOut()).event)
+            // The user gives up; later, lost, the device is removed from another one.
+            val remove = a.groups.stageRemoveDevice(b.slot(), now)
+            a.groups.applyStaged(remove)
+            b.groups.processCommit(deviceGroup, remove.framedCommitBytes)
+            assertTrue(b.manager.isUnlinkedDevice())
+        }
+
+    @Test
+    fun aLeavingCommitOnlyStagedDoesNotKeepARemovalFromUnlinking() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val deviceGroup = assertNotNull(b.groups.deviceGroupNostrId())
+            b.groups.stageSignOut()
+            val remove = a.groups.stageRemoveDevice(b.slot(), now)
+            a.groups.applyStaged(remove)
+            b.groups.processCommit(deviceGroup, remove.framedCommitBytes)
+            assertTrue(b.manager.isUnlinkedDevice())
+        }
 }
