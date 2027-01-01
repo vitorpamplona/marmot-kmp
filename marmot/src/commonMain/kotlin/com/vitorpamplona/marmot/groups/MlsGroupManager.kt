@@ -367,6 +367,37 @@ class MlsGroupManager(
     }
 
     /**
+     * Unconditionally replace [nostrGroupId]'s live MLS group with [state], even when its
+     * `groupContext` is unchanged.
+     *
+     * Intended for transactional rollback recovery: unlike [installState] (the convergence
+     * branch-rewind primitive, which returns early when `groupContext` matches), this restores
+     * the in-memory secret-tree ratchet when a host rolls back an application-message decryption
+     * without wiping stored state or [retainedEpochs] the way [removeGroupState] does.
+     *
+     * Existing [retainedEpochs] are preserved as-is and the outgoing live epoch is intentionally
+     * not pushed into the retention window (so rolled-back uncommitted epochs do not evict older
+     * retained epochs). For convergence branch rewinds where traffic on the abandoned epoch must
+     * remain peelable, use [installState].
+     *
+     * This leaf's own sender ratchet is never rewound while the epoch is unchanged: a message sent
+     * after [state] was taken is already out, and reusing its generation would encrypt under a spent
+     * key and leave the next message unreadable to every peer. When the reload also goes back an
+     * epoch, the live ratchet belongs to the later epoch and cannot be carried over, so [state] must
+     * then have been taken after the last message sent in its own epoch.
+     */
+    suspend fun reloadState(
+        nostrGroupId: HexKey,
+        state: MlsGroupState,
+    ) = mutex.withLock {
+        val restored = MlsGroup.restore(state, MarmotGroupPolicy)
+        groups[nostrGroupId]?.exportOwnSenderRatchet()?.let { restored.restoreOwnSenderRatchet(it) }
+        putGroup(nostrGroupId, restored)
+        formerTrees.remove(nostrGroupId)
+        persistGroup(nostrGroupId)
+    }
+
+    /**
      * [installState], but only while the live group is still at [expected]: a Commit staged from
      * [expected] whose publish was in flight while peer Commits were applied must not rewind the
      * group off them. False, and nothing changed, when the group moved on.

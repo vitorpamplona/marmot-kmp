@@ -80,7 +80,29 @@ class ConvergenceResolution(
     val outcomes: List<CommitOutcome>,
     /** Which step of branch selection chose the canonical branch over the next one; null with a single branch. */
     val decisiveRule: BranchSelector.DecisiveRule? = null,
+    /**
+     * Whether the selected branch met the app-witness quorum ([CandidateBranch.witnessQuorumMet]);
+     * false when the pass selected no branch. MDK's conformance vectors name it `witness_quorum_met`.
+     */
+    val witnessQuorumMet: Boolean = false,
+    /**
+     * The selected branch's `app_witness_score` ([CandidateBranch.appWitnessScore]), or null when
+     * the pass selected no branch. The vectors assert a floor on it, `min_app_witness_score`.
+     */
+    val appWitnessScore: Long? = null,
 ) {
+    /** The 3.x constructor, kept so code compiled against it still links. */
+    @Deprecated("Use the constructor with the witness fields.", level = DeprecationLevel.HIDDEN)
+    constructor(
+        groupId: HexKey,
+        status: ConvergenceStatus,
+        lifecycle: GroupLifecycleState,
+        canonicalEpoch: Long,
+        rewound: Boolean,
+        outcomes: List<CommitOutcome>,
+        decisiveRule: BranchSelector.DecisiveRule?,
+    ) : this(groupId, status, lifecycle, canonicalEpoch, rewound, outcomes, decisiveRule, false, null)
+
     /** The 2.x constructor, kept so code compiled against it still links. */
     @Deprecated("Use the constructor with decisiveRule. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -892,6 +914,8 @@ class MarmotConvergenceEngine(
                     rewound = rewound,
                     outcomes = graph.outcomes,
                     decisiveRule = decisiveRule,
+                    witnessQuorumMet = selected?.witnessQuorumMet(policy) ?: false,
+                    appWitnessScore = selected?.appWitnessScore(policy),
                 ).also { ctx.lastContested = it }
             }
         write?.let { writeWindow(it) }
