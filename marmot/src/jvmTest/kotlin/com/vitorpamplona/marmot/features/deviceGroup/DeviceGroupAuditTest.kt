@@ -143,6 +143,32 @@ class DeviceGroupAuditTest {
         override suspend fun save(keyPackages: PrivateKeyPackages) = inner.save(keyPackages)
     }
 
+    /** A store that keeps each outbox entry as its own record, as an app's should: [save] rewrites them all. */
+    private class SplitOutboxStore : DeviceGroupOutboxStore {
+        private val entries = ArrayList<OutboundGroupEvent>()
+        var saves = 0
+        var entriesWritten = 0
+
+        override suspend fun load(): DeviceGroupOutbox? = DeviceGroupOutbox(entries.toList())
+
+        override suspend fun save(outbox: DeviceGroupOutbox) {
+            saves++
+            entriesWritten += outbox.events.size
+            entries.clear()
+            entries.addAll(outbox.events)
+        }
+
+        override suspend fun update(
+            added: List<OutboundGroupEvent>,
+            removed: Collection<String>,
+        ): Boolean {
+            entries.removeAll { it.signedEvent.id in removed }
+            entries.addAll(added)
+            entriesWritten += added.size
+            return true
+        }
+    }
+
     private class Stores(
         val keys: KeyPair,
     ) {
@@ -152,7 +178,7 @@ class DeviceGroupAuditTest {
         val trust = InMemoryDeviceGroupTrustStore()
         val privateKeyPackages = CountingKeyPackageStore()
         val membership = WatchedMembershipStore()
-        val outbox = InMemoryDeviceGroupOutboxStore()
+        val outbox = SplitOutboxStore()
     }
 
     private inner class Device(
@@ -562,5 +588,31 @@ class DeviceGroupAuditTest {
             a.groups.topUpSiblings(now + 2)
             a.groups.keyPackageRequestsDue(now + 3)
             assertEquals(before, a.stores.privateKeyPackages.loads, "each chat and sibling decrypted the whole record again")
+        }
+
+    // ---- 12. the outbox is not rewritten whole for each entry queued or acknowledged ---------------
+
+    @Test
+    fun aStoreThatSplitsTheOutboxIsNotRewrittenForEachEntry() =
+        runBlocking<Unit> {
+            val (a, _) = linkedPair()
+            val savesBefore = a.stores.outbox.saves
+            val queued = a.groups.keyPackageRequestsDue(now)
+            assertTrue(queued.isNotEmpty())
+            assertEquals(
+                queued.map { it.signedEvent.id },
+                a.stores.outbox
+                    .load()!!
+                    .events
+                    .map { it.signedEvent.id },
+            )
+            a.groups.ackOutbox(queued.map { it.signedEvent.id })
+            assertTrue(
+                a.stores.outbox
+                    .load()!!
+                    .events
+                    .isEmpty(),
+            )
+            assertEquals(savesBefore, a.stores.outbox.saves, "each enqueue and acknowledgement rewrote every entry")
         }
 }

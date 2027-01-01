@@ -517,6 +517,18 @@ class MarmotDeviceGroupManager internal constructor(
         }
     }
 
+    /**
+     * Persists [next], the whole outbox, as the change of [added] and [removed] when the store keeps
+     * its entries one by one ([DeviceGroupOutboxStore.update]); otherwise rewrites all of it.
+     */
+    private suspend fun saveOutbox(
+        next: List<OutboundGroupEvent>,
+        added: List<OutboundGroupEvent> = emptyList(),
+        removed: Set<HexKey> = emptySet(),
+    ) {
+        if (!outboxStore.update(added, removed)) outboxStore.save(DeviceGroupOutbox(next))
+    }
+
     private suspend fun requireOutboxCapacity(needed: Int) {
         check(hasOutboxCapacity(needed)) {
             "Device-group outbox capacity exceeded (max=${DeviceGroupOutbox.MAX_EVENTS})"
@@ -533,18 +545,18 @@ class MarmotDeviceGroupManager internal constructor(
         if (events.isEmpty()) return
         loadOutbox()
         val updated = outbox.toMutableList()
-        var added = false
+        val added = ArrayList<OutboundGroupEvent>()
         for (event in events) {
             if (updated.none { it.signedEvent.id == event.signedEvent.id }) {
                 updated.add(event)
-                added = true
+                added.add(event)
             }
         }
-        if (!added) return
+        if (added.isEmpty()) return
         check(updated.size <= DeviceGroupOutbox.MAX_EVENTS) {
             "Device-group outbox capacity exceeded (max=${DeviceGroupOutbox.MAX_EVENTS})"
         }
-        outboxStore.save(DeviceGroupOutbox(updated))
+        saveOutbox(updated, added = added)
         outbox = updated
         outboxDirtyForCallback = true
     }
@@ -584,7 +596,7 @@ class MarmotDeviceGroupManager internal constructor(
             val acked = eventIds.toSet()
             val remaining = outbox.filterNot { it.signedEvent.id in acked }
             if (remaining.size == outbox.size) return@withOutboxNotifyLock
-            outboxStore.save(DeviceGroupOutbox(remaining))
+            saveOutbox(remaining, removed = outbox.mapNotNullTo(HashSet()) { e -> e.signedEvent.id.takeIf { it in acked } })
             outbox = remaining
             noteBroadcastAcked()
             reconcilePendingOutboxWork(TimeUtils.now())
@@ -2162,7 +2174,7 @@ class MarmotDeviceGroupManager internal constructor(
             // Persist before clearing trust so a failed save or retry never loses the filter key.
             val kept = if (discarded != null) outbox.filterNot { it.nostrGroupId == discarded } else outbox
             if (kept.size != outbox.size) {
-                outboxStore.save(DeviceGroupOutbox(kept))
+                saveOutbox(kept, removed = outbox.filter { it.nostrGroupId == discarded }.mapTo(HashSet()) { it.signedEvent.id })
                 outbox = kept
             }
             // Persist empty work record strictly BEFORE clearing trust or discarding group state so
