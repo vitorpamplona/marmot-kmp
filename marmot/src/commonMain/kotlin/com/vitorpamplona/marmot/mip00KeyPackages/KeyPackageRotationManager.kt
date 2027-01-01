@@ -833,8 +833,7 @@ class KeyPackageRotationManager(
     suspend fun nextRefreshDueAt(): Long? = nextRefreshDueAt(excluding = emptySet())
 
     /** When the next active KeyPackage outside [excluding]'s refresh falls due; null without one. */
-    suspend fun nextRefreshDueAt(excluding: Set<String>): Long? =
-        mutex.withLock { activeBundles.filterKeys { it !in excluding }.values.minOfOrNull { refreshDueAt(it) } }
+    suspend fun nextRefreshDueAt(excluding: Set<String>): Long? = mutex.withLock { activeBundles.filterKeys { it !in excluding }.values.minOfOrNull { refreshDueAt(it) } }
 
     /**
      * Delete the private keys of every retained bundle past its bound, and save
