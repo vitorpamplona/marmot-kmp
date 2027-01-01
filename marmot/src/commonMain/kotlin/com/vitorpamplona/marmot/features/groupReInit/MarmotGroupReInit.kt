@@ -38,6 +38,7 @@ import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.features.deviceGroup.DeviceGroupOutbox
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceUnlinkedException
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
 import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemType
@@ -54,8 +55,11 @@ import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.crypto.SignatureKeyPair
+import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.MlsGroupState
 import com.vitorpamplona.mls.messages.KeyPackageBundleCodec
+import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.mls.tree.Extension
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -108,7 +112,7 @@ enum class ReInitSuccessorStatus {
     /** A day passed (or the abandonment deadline) without the successor: the notice shows. */
     NOT_RECEIVED,
 
-    /** The user dismissed the notice; the predecessor's resumption PSK is gone. */
+    /** The user dismissed the notice; the predecessor is marked erased and its unused offers are gone. */
     DISMISSED,
 }
 
@@ -129,9 +133,12 @@ enum class ReInitSuccessorStatus {
  * and seals one Welcome per leaf ([completeUpgrade], Phase 2). [advance] drives all of it, with the
  * auto-upgrade tiers and the random delays before the request and before the commit.
  *
- * A predecessor is retired: its traffic is dropped once the ReInit settled, and its resumption PSK
- * and unused offers are erased at the abandonment deadline, when the successor joins, or when the
- * user dismisses the "successor not received" notice ([successorStatus]).
+ * A predecessor is retired: its traffic is dropped once the ReInit settled, and it is marked erased
+ * (MDK's `resumption_psk_erased`) with its unused offers wiped at the abandonment deadline, when the
+ * successor joins, or when the user dismisses the "successor not received" notice
+ * ([successorStatus]). The mark refuses every later ReInit Welcome into it; the resumption PSK
+ * itself stays in the predecessor's MLS state, which mls-kmp has no call to wipe yet (see
+ * [ReInitPredecessor.erased]).
  *
  * Kinds 462 and 463 go through a durable outbox kept in [store]: a crash or an offline relay
  * does not lose one, and [advance] sends what is still owed.
@@ -185,8 +192,21 @@ class MarmotGroupReInit internal constructor(
     @Volatile
     var onWelcomes: (suspend (List<WelcomeDelivery>) -> Unit)? = null
 
+    /** Guards [loaded] and every read-modify-write of [store]; never held across a signer or relay call. */
     private val mutex = Mutex()
+
+    /**
+     * Serializes the admin steps (request, Phase 1, Phase 2) so two of them never act on one upgrade
+     * record at once: a UI's [commitUpgrade] racing [advance] would otherwise save two creator keys
+     * and keep the one the published ReInit does not name. Held across signer and relay calls, but
+     * no read and no member path takes it.
+     */
+    private val adminMutex = Mutex()
     private var loaded: ReInitStoreState? = null
+
+    /** Offers that passed [GroupReInitRules.validateOffer], by [offerCacheKey], with their lifetime: an [advance] pass re-checks only the clock. */
+    private val validatedOffers = LinkedHashMap<String, LongArray>()
+    private val validatedOffersLock = Mutex()
 
     private val lineageFlow = MutableStateFlow<Map<HexKey, HexKey>>(emptyMap())
 
@@ -288,6 +308,12 @@ class MarmotGroupReInit internal constructor(
         nostrGroupId: HexKey,
         targetSuite: Int = MlsCiphersuite.PQ.id,
         now: Long = TimeUtils.now(),
+    ): String = adminMutex.withLock { requestUpgradeLocked(nostrGroupId, targetSuite, now) }
+
+    private suspend fun requestUpgradeLocked(
+        nostrGroupId: HexKey,
+        targetSuite: Int,
+        now: Long,
     ): String {
         if (m.isUnlinkedDevice()) throw MarmotDeviceUnlinkedException("upgrade a group")
         upgradeBlockerNow(nostrGroupId, targetSuite)?.let { throw IllegalStateException("Cannot upgrade $nostrGroupId: $it") }
@@ -316,47 +342,112 @@ class MarmotGroupReInit internal constructor(
     ): List<Int> {
         val group = m.groupManager.getGroup(nostrGroupId) ?: return emptyList()
         val upgrade = upgradeIn(nostrGroupId) ?: return emptyList()
-        val view = group.view()
-        val offered =
-            upgrade.offers
-                .filter { offer ->
-                    try {
-                        GroupReInitRules.validateOffer(view, group.epoch, offer.asWire(upgrade.targetCiphersuite), offer.senderLeafIndex, offer.senderPubKey, now, requireMinRemainingLifetime = true)
-                        true
-                    } catch (e: IllegalStateException) {
-                        false
-                    } catch (e: IllegalArgumentException) {
-                        false
-                    }
-                }.map { it.senderLeafIndex }
-                .toSet()
-        return group.members().map { it.first }.filter { it != group.leafIndex && it !in offered }
+        val offered = selectOffers(nostrGroupId, group, upgrade, now)
+        return otherLeaves(group).filter { it !in offered }
     }
+
+    private fun otherLeaves(group: MlsGroup): List<Int> = group.members().map { it.first }.filter { it != group.leafIndex }
+
+    /**
+     * MDK's staged creator offers: for every current non-blank leaf but this device's, the one
+     * offer received from it that validates against the leaf as it is now and has a week left. An
+     * offer from a leaf that has since left, or been replaced, is never selected.
+     */
+    private suspend fun selectOffers(
+        nostrGroupId: HexKey,
+        group: MlsGroup,
+        upgrade: ReInitAdminUpgrade,
+        now: Long,
+    ): Map<Int, ReInitReceivedOffer> {
+        val current = otherLeaves(group).toSet()
+        val view = group.view()
+        val selected = LinkedHashMap<Int, ReInitReceivedOffer>()
+        for (offer in upgrade.offers) {
+            if (offer.senderLeafIndex !in current || offer.senderLeafIndex in selected) continue
+            if (isSelectable(nostrGroupId, group, view, upgrade.targetCiphersuite, offer, now)) selected[offer.senderLeafIndex] = offer
+        }
+        return selected
+    }
+
+    /**
+     * [GroupReInitRules.validateOffer] with `requireMinRemainingLifetime`, its signature checks run
+     * once per offer, leaf and epoch: a pass over an unchanged group re-checks only the clock.
+     */
+    private suspend fun isSelectable(
+        nostrGroupId: HexKey,
+        group: MlsGroup,
+        view: GroupView,
+        targetSuite: Int,
+        offer: ReInitReceivedOffer,
+        now: Long,
+    ): Boolean {
+        val oldLeaf = view.leafNode(offer.senderLeafIndex) ?: return false
+        val key = offerCacheKey(nostrGroupId, group.epoch, offer, oldLeaf.signatureKey, targetSuite)
+        val lifetime =
+            validatedOffersLock.withLock { validatedOffers[key] }
+                ?: try {
+                    val kp = GroupReInitRules.validateOffer(view, group.epoch, offer.asWire(targetSuite), offer.senderLeafIndex, offer.senderPubKey, now, requireMinRemainingLifetime = false)
+                    val range = kp.leafNode.lifetime ?: return false
+                    longArrayOf(range.notBefore, range.notAfter).also { valid ->
+                        validatedOffersLock.withLock {
+                            validatedOffers[key] = valid
+                            while (validatedOffers.size > MAX_VALIDATED_OFFERS) validatedOffers.remove(validatedOffers.keys.first())
+                        }
+                    }
+                } catch (e: IllegalStateException) {
+                    return false
+                } catch (e: IllegalArgumentException) {
+                    return false
+                }
+        return lifetime[0] <= now && now <= lifetime[1] && lifetime[1] >= now + GroupReInitV1.MIN_OFFER_REMAINING_LIFETIME_SECS
+    }
+
+    private fun offerCacheKey(
+        nostrGroupId: HexKey,
+        epoch: Long,
+        offer: ReInitReceivedOffer,
+        oldLeafSignatureKey: ByteArray,
+        targetSuite: Int,
+    ): String = "$nostrGroupId|$epoch|${offer.senderLeafIndex}|${offer.senderPubKey}|${oldLeafSignatureKey.toHexKey()}|$targetSuite|${offer.sendingEpoch}|${sha256(offer.keyPackage).toHexKey()}"
 
     /**
      * Phase 1 (`protocol-core/reinit.md`): once every other leaf has a selectable offer, commit the
      * sole pathless ReInit naming a fresh creator key of the target suite, a fresh 16-byte group id
-     * and a rotated `nostr_group_id`. Returns whether a relay took it.
+     * and a rotated `nostr_group_id`, over exactly one selected offer per other leaf (MDK's staged
+     * creator offers), which the record keeps for Phase 2. Returns whether a relay acknowledged it.
+     *
+     * Unacknowledged is not refused: the publish obligation stays open, the creator key stays in the
+     * record, and [advance] ([completeUpgrade]) retries the publish until it resolves. The record
+     * goes back to collecting only when nothing of the ReInit can still land.
      */
     suspend fun commitUpgrade(
         nostrGroupId: HexKey,
         now: Long = TimeUtils.now(),
+    ): Boolean = adminMutex.withLock { commitUpgradeLocked(nostrGroupId, now) }
+
+    private suspend fun commitUpgradeLocked(
+        nostrGroupId: HexKey,
+        now: Long,
     ): Boolean {
         if (m.isUnlinkedDevice()) throw MarmotDeviceUnlinkedException("upgrade a group")
         val upgrade = upgradeIn(nostrGroupId) ?: throw IllegalStateException("No upgrade was requested in $nostrGroupId")
         check(upgrade.phase != ReInitAdminUpgrade.PHASE_COMMITTED) { "The ReInit of $nostrGroupId was already committed" }
         upgradeBlockerNow(nostrGroupId, upgrade.targetCiphersuite)?.let { throw IllegalStateException("Cannot upgrade $nostrGroupId: $it") }
-        val missing = missingOffers(nostrGroupId, now)
-        check(missing.isEmpty()) { "reinit_missing_valid_leaf_offer: leaves $missing have no valid offer" }
-
         val group = m.groupManager.getGroup(nostrGroupId) ?: throw IllegalStateException("not a member")
+        val selected = selectOffers(nostrGroupId, group, upgrade, now)
+        val missing = otherLeaves(group).filter { it !in selected }
+        check(missing.isEmpty()) { "reinit_missing_valid_leaf_offer: leaves $missing have no valid offer" }
+        val offers = selected.values.toList()
+        phase2DeliveryProblem(group, offers)?.let { throw IllegalStateException(it) }
+
         val suite = MlsCiphersuite.fromId(upgrade.targetCiphersuite) ?: throw IllegalStateException("unknown ciphersuite")
         val creator = CurrentProfileGroupFactory.newLeafIdentity(m.signer, suite, successorComponents(), m.pqKeyPairOrNull()) { key -> m.deviceGroups?.ownTagComponents(key).orEmpty() }
-        val requireV3Only = requiresV3Only(group, upgrade, suite, creator.leafExtensions)
+        val requireV3Only = requiresV3Only(group, offers, suite, creator.leafExtensions)
         val newGroupId = RandomInstance.bytes(NEW_GROUP_ID_SIZE)
         val newNostrGroupId = RandomInstance.bytes(NostrRoutingV1.GROUP_ID_SIZE)
         val committed =
             upgrade.copy(
+                offers = offers,
                 creatorPrivateKey = creator.keyPair.privateKey,
                 creatorPublicKey = creator.keyPair.publicKey,
                 creatorLeafExtensions = encodeExtensions(creator.leafExtensions),
@@ -379,16 +470,21 @@ class MarmotGroupReInit internal constructor(
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                mutex.withLock { replaceUpgrade(upgrade) }
+                // Back to collecting only while nothing of ours can still land: no publish
+                // obligation open (a relay may hold it) and no ReInit applied.
+                val inFlight = m.lifecycle(nostrGroupId) == GroupLifecycleState.PENDING_PUBLISH || m.groupManager.getGroup(nostrGroupId)?.reInitPending != null
+                if (!inFlight) {
+                    mutex.withLock { replaceUpgrade(upgrade) }
+                    committed.creatorPrivateKey.fill(0)
+                }
                 throw e
             }
-        if (!publication.confirmed) {
-            mutex.withLock { replaceUpgrade(upgrade) }
-        } else {
-            recordReInitializedRow(nostrGroupId, m.signer.pubKey)
-            // The applied ReInit opened a convergence pass (`Recovering`) that nothing else carries.
-            m.carryConvergence()
-        }
+        // Unconfirmed is not rejected (`commitAndPublish` leaves the obligation UNKNOWN and
+        // retryable): members may already have frozen on the relay's copy, so the creator key stays
+        // and [completeUpgrade] retries the publish. The `group_reinitialized` row is written once
+        // the ReInit settles ([noteSettled]), whichever path confirmed it.
+        // The applied ReInit opened a convergence pass (`Recovering`) that nothing else carries.
+        if (publication.confirmed) m.carryConvergence()
         return publication.confirmed
     }
 
@@ -399,7 +495,7 @@ class MarmotGroupReInit internal constructor(
      */
     private fun requiresV3Only(
         group: MlsGroup,
-        upgrade: ReInitAdminUpgrade,
+        offers: List<ReInitReceivedOffer>,
         suite: MlsCiphersuite,
         creatorLeafExtensions: List<Extension>,
     ): Boolean {
@@ -413,7 +509,7 @@ class MarmotGroupReInit internal constructor(
             val leaf = view.leafNode(i) ?: continue
             if (AccountIdentityProofs.leafProblem(leaf, parentSuite, v3Only) != null) return false
         }
-        return upgrade.offers.all { offer ->
+        return offers.all { offer ->
             val kp =
                 try {
                     KeyPackageUtils.decodeKeyPackage(offer.keyPackage)
@@ -435,21 +531,36 @@ class MarmotGroupReInit internal constructor(
     suspend fun completeUpgrade(
         nostrGroupId: HexKey,
         now: Long = TimeUtils.now(),
+    ): HexKey? = adminMutex.withLock { completeUpgradeLocked(nostrGroupId, now) }
+
+    private suspend fun completeUpgradeLocked(
+        nostrGroupId: HexKey,
+        now: Long,
     ): HexKey? {
         val upgrade = upgradeIn(nostrGroupId) ?: return null
         if (upgrade.phase != ReInitAdminUpgrade.PHASE_COMMITTED) return null
+        // A Phase 2 built before a crash: finish that one, never a second successor.
+        mutex.withLock { state().phase2.firstOrNull { it.oldNostrGroupId == nostrGroupId } }?.let { return finishPhase2(it, upgrade) }
+        // The ReInit's publish went unacknowledged: retry it, as `commitAndPublish` would before
+        // the group's next commit. Confirmed, it applies the ReInit here.
+        if (m.lifecycle(nostrGroupId) == GroupLifecycleState.PENDING_PUBLISH) m.retryPendingPublishObligations(onlyGroupId = nostrGroupId)
         val group = m.groupManager.getGroup(nostrGroupId) ?: return null
         val settled = m.lifecycle(nostrGroupId) == GroupLifecycleState.STABLE
         val reinit = group.reInitPending
         if (reinit == null) {
-            // Lost to an ordinary Commit from the same epoch: the group moved on without freezing.
-            if (settled && upgrade.commitEpoch >= 0 && group.epoch > upgrade.commitEpoch) {
-                Log.d(TAG) { "The ReInit of ${nostrGroupId.take(8)}… lost branch selection; a later pass starts over" }
+            // Stable with no obligation left and no ReInit applied: ours did not land (an ordinary
+            // Commit from the same epoch won, or the publish failed for good), and cannot any more.
+            if (settled && upgrade.commitEpoch >= 0 && group.epoch >= upgrade.commitEpoch) {
+                Log.d(TAG) { "The ReInit of ${nostrGroupId.take(8)}… did not land; a later pass starts over" }
                 dropUpgrade(nostrGroupId)
             }
             return null
         }
-        if (!settled) return null
+        if (!settled) {
+            // A ReInit confirmed on a retry opened a convergence pass that nothing else carries.
+            m.carryConvergence()
+            return null
+        }
         // Our ReInit is not the one that settled (another admin's won): ours is void, and this
         // device follows the winner's Welcome as any member does.
         if (!reinit.groupId.contentEquals(upgrade.newGroupId)) {
@@ -479,67 +590,166 @@ class MarmotGroupReInit internal constructor(
                 Log.w(TAG, "Phase 2 of $nostrGroupId abandoned: an offer no longer validates", e)
                 abandonPhase2(nostrGroupId)
                 return null
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Phase 2 of $nostrGroupId abandoned: an offer no longer decodes", e)
+                abandonPhase2(nostrGroupId)
+                return null
             }
         val leafExtensions = decodeExtensions(upgrade.creatorLeafExtensions)
         val suite = MlsCiphersuite.fromId(upgrade.targetCiphersuite) ?: return null
-        val successor =
-            group.reinit(
-                keyPackages.map { it.first.toTlsBytes() },
-                includeRatchetTreeInWelcome = true,
-                creator =
-                    MlsGroup.SuccessorCreator(
-                        SignatureKeyPair(upgrade.creatorPrivateKey, upgrade.creatorPublicKey),
-                        leafExtensions,
-                        MarmotCapabilities.currentProfileLeaf(MlsCiphersuite.preferenceOrder(m.supportedCiphersuites + suite.id)),
-                    ),
+        val creator =
+            MlsGroup.SuccessorCreator(
+                SignatureKeyPair(upgrade.creatorPrivateKey, upgrade.creatorPublicKey),
+                leafExtensions,
+                MarmotCapabilities.currentProfileLeaf(MlsCiphersuite.preferenceOrder(m.supportedCiphersuites + suite.id)),
             )
+        val kpBytes = keyPackages.map { it.first.toTlsBytes() }
+        // `features/ratchet-tree-reference.md`, as MDK's external-tree Phase 2: the tree by reference
+        // when every offer takes it that way and the send policy asks for it, inline otherwise.
+        var inline: MlsGroup.SuccessorGroup? = null
+        val byReferenceWanted =
+            treeByReferencePossible(keyPackages.map { it.first }) &&
+                when (m.ratchetTreeSendPolicy) {
+                    RatchetTreeSendPolicy.INLINE -> {
+                        false
+                    }
+
+                    RatchetTreeSendPolicy.WHEN_SUPPORTED -> {
+                        true
+                    }
+
+                    RatchetTreeSendPolicy.WHEN_LARGE -> {
+                        val built = group.reinit(kpBytes, includeRatchetTreeInWelcome = true, creator = creator)
+                        inline = built
+                        // The largest one-recipient Welcome, as it travels (about 7/3 of its MLS bytes).
+                        val largest = built.commit.welcomeBytes?.let { w -> WelcomeInspection.splitPerRecipient(w).maxOfOrNull { it.second.size } } ?: 0
+                        largest.toLong() * 7 / 3 > RatchetTreeSendPolicy.INLINE_THRESHOLD_BYTES
+                    }
+                }
+        var reference: RatchetTreeReference? = null
+        var chosen = inline
+        if (byReferenceWanted) {
+            val byReference = group.reinit(kpBytes, includeRatchetTreeInWelcome = false, creator = creator)
+            reference = m.uploadSuccessorTree(nostrGroupId, byReference.group)
+            if (reference != null) {
+                chosen = byReference
+            } else {
+                Log.w(TAG) { "No endpoint stored the successor's tree of ${nostrGroupId.take(8)}…; its Welcomes carry it inline" }
+            }
+        }
+        val successor = chosen ?: group.reinit(kpBytes, includeRatchetTreeInWelcome = true, creator = creator)
         val newNostrId = successor.group.currentNostrGroupId() ?: throw IllegalStateException("The successor carries no routing")
-        m.adoptSuccessorGroup(newNostrId, successor.group, predecessor = nostrGroupId)
         val welcomeBytes = successor.commit.welcomeBytes ?: throw IllegalStateException("The successor's creation produced no Welcome")
-        val relays = m.groupRelays(newNostrId)
-        val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
+        val relays = m.groupRelays(nostrGroupId)
+        val perRecipient = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
         val deliveries =
             keyPackages.mapNotNull { (kp, offer) ->
                 val ref = kp.reference()
-                val single = byRef[ref.toHexKey()] ?: return@mapNotNull null
+                val single = perRecipient[ref.toHexKey()] ?: return@mapNotNull null
                 val delivery =
                     when (val presence = NostrWelcomeWrapKeyV1.presenceIn(kp)) {
                         is NostrWelcomeWrapKeyV1.Presence.Present -> {
                             WelcomeDelivery(
-                                WelcomeGiftWrap.wrapPqForRecipient(single, presence.key, ref, offer.senderPubKey, deliveryKind = MarmotPqWelcomeV1.DELIVERY_REINIT),
+                                WelcomeGiftWrap.wrapPqForRecipient(single, presence.key, ref, offer.senderPubKey, ratchetTree = reference, deliveryKind = MarmotPqWelcomeV1.DELIVERY_REINIT),
                                 offer.senderPubKey,
                                 MarmotPqWelcomeV1.KIND,
                             )
                         }
 
                         else -> {
-                            WelcomeDelivery(WelcomeGiftWrap.wrapReInitForRecipient(Base64.encode(single), ref, relays, offer.senderPubKey, m.signer), offer.senderPubKey)
+                            WelcomeDelivery(WelcomeGiftWrap.wrapReInitForRecipient(Base64.encode(single), ref, relays, offer.senderPubKey, m.signer, ratchetTree = reference), offer.senderPubKey)
                         }
                     }
                 // MDK's `deliver_until`: a week, or the KeyPackage's end if sooner.
                 val until = minOf(now + WELCOME_DELIVERY_WINDOW_SECS, kp.leafNode.lifetime?.notAfter ?: Long.MAX_VALUE)
-                delivery to until
+                val json = delivery.giftWrapEvent.toJson()
+                if (json.length > MAX_WELCOME_EVENT_BYTES) Log.w(TAG) { "A successor Welcome of ${nostrGroupId.take(8)}… is ${json.length} bytes, past the ${MAX_WELCOME_EVENT_BYTES}-byte event size relays are asked to take" }
+                ReInitPendingWelcome(delivery.giftWrapEvent.id, delivery.recipientPubKey, json, delivery.welcomeKind, until)
             }
+        // Durable before the adoption: a crash from here on resumes into this successor.
+        val staged = ReInitPhase2Staged(nostrGroupId, newNostrId, successor.group.saveState().encodeTls(), deliveries)
         mutex.withLock {
             val s = state()
-            s.offers.filter { it.oldNostrGroupId == nostrGroupId }.forEach { it.wrapPrivateKey.fill(0) }
+            save(s.copy(phase2 = s.phase2.filterNot { it.oldNostrGroupId == nostrGroupId } + staged))
+        }
+        return finishPhase2(staged, upgrade, successor.group)
+    }
+
+    /**
+     * Phase 2's second half, idempotent: adopt the staged successor (unless this device already
+     * holds it), then record the lineage, queue its Welcomes, retire the predecessor's offers and
+     * end the upgrade, in one save.
+     */
+    private suspend fun finishPhase2(
+        staged: ReInitPhase2Staged,
+        upgrade: ReInitAdminUpgrade,
+        built: MlsGroup? = null,
+    ): HexKey {
+        val oldId = staged.oldNostrGroupId
+        val newNostrId = staged.newNostrGroupId
+        val successor =
+            m.groupManager.getGroup(newNostrId)
+                ?: (built ?: MlsGroup.restore(MlsGroupState.decodeTls(staged.successorState), MarmotGroupPolicy))
+        m.adoptSuccessorGroup(newNostrId, successor, predecessor = oldId)
+        val held = m.groupManager.getGroup(newNostrId) ?: successor
+        mutex.withLock {
+            val s = state()
+            val retired = s.offers.filter { it.oldNostrGroupId == oldId }
+            val ids = staged.welcomes.map { it.id }.toSet()
             save(
                 s.copy(
-                    offers = s.offers.filterNot { it.oldNostrGroupId == nostrGroupId },
-                    upgrades = s.upgrades.filterNot { it.nostrGroupId == nostrGroupId },
-                    pendingWelcomes = s.pendingWelcomes + deliveries.map { (it, until) -> ReInitPendingWelcome(it.giftWrapEvent.id, it.recipientPubKey, it.giftWrapEvent.toJson(), it.welcomeKind, until) },
-                    lineage = s.lineage + (nostrGroupId to newNostrId),
-                    links = s.links.withLink(linkOf(nostrGroupId, newNostrId, successor.group)),
-                    // The resumption PSK has done its work: MDK's `resumption_psk_erased`.
-                    predecessors = s.predecessors.map { if (it.nostrGroupId == nostrGroupId) it.copy(erased = true) else it },
-                    deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == nostrGroupId },
+                    offers = s.offers - retired.toSet(),
+                    upgrades = s.upgrades.filterNot { it.nostrGroupId == oldId },
+                    pendingWelcomes = s.pendingWelcomes.filterNot { it.id in ids } + staged.welcomes,
+                    lineage = s.lineage + (oldId to newNostrId),
+                    links = s.links.withLink(linkOf(oldId, newNostrId, held)),
+                    // MDK's `resumption_psk_erased`: see [ReInitPredecessor.erased] for what it covers.
+                    predecessors = s.predecessors.map { if (it.nostrGroupId == oldId) it.copy(erased = true) else it },
+                    deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == oldId },
+                    phase2 = s.phase2.filterNot { it.oldNostrGroupId == oldId },
                 ),
             )
+            retired.forEach { it.wipe() }
         }
-        val sealed = deliveries.map { it.first }
+        // The successor's state holds the creator key now; the record's copy is gone with it.
+        upgrade.creatorPrivateKey.fill(0)
+        val sealed = staged.welcomes.mapNotNull { it.toDelivery() }
         onWelcomes?.let { deliver -> if (sealed.isNotEmpty()) deliver(sealed) }
-        Log.d(TAG) { "Reinitialized ${nostrGroupId.take(8)}… into ${newNostrId.take(8)}…, ${sealed.size} Welcome(s)" }
+        Log.d(TAG) { "Reinitialized ${oldId.take(8)}… into ${newNostrId.take(8)}…, ${sealed.size} Welcome(s)" }
         return newNostrId
+    }
+
+    private fun ReInitPendingWelcome.toDelivery(): WelcomeDelivery? = (Event.fromJsonOrNull(giftWrapJson) as? GiftWrapEvent)?.let { WelcomeDelivery(it, recipientPubKey, welcomeKind) }
+
+    /** Whether Phase 2 can send the tree by reference: [MarmotManager.ratchetTreeBlobs] is set, the send policy is not inline, and every offer lists `0xf2e1`. */
+    private fun treeByReferencePossible(keyPackages: List<MlsKeyPackage>): Boolean = m.ratchetTreeBlobs != null && m.ratchetTreeSendPolicy != RatchetTreeSendPolicy.INLINE && keyPackages.isNotEmpty() && keyPackages.all { MarmotCapabilities.joinsFromTreeReference(it) }
+
+    /**
+     * Why Phase 2 could not reach every member of [group] over [offers], or null: checked before the
+     * ReInit commit (MDK commits Phase 1 only once Phase 2 can deliver, `EventTooLarge`). A Welcome
+     * that must carry the tree inline is estimated from the offers' sizes.
+     */
+    private fun phase2DeliveryProblem(
+        group: MlsGroup,
+        offers: List<ReInitReceivedOffer>,
+    ): String? {
+        val kps =
+            try {
+                offers.map { KeyPackageUtils.decodeKeyPackage(it.keyPackage) }
+            } catch (e: IllegalArgumentException) {
+                return "reinit_missing_valid_leaf_offer: an offer does not decode"
+            }
+        if (treeByReferencePossible(kps)) return null
+        // The successor's tree: every offered leaf, the creator's (about the largest offer), and a
+        // parent node per leaf at most, each with an HPKE key of the target suite.
+        val largest = offers.maxOfOrNull { it.keyPackage.size.toLong() } ?: 0L
+        val parentKey =
+            kps.maxOfOrNull {
+                it.leafNode.encryptionKey.size
+                    .toLong()
+            } ?: 0L
+        val tree = offers.sumOf { it.keyPackage.size.toLong() } + largest + (offers.size + 1) * (parentKey + PARENT_NODE_OVERHEAD_BYTES) + group.view().extensions.sumOf { it.extensionData.size.toLong() }
+        return inlineWelcomeProblem(tree, offers.size + 1)
     }
 
     /** The successor Welcomes Phase 2 sealed and the app has not yet reported delivered, minus those past their `deliver_until`. */
@@ -551,9 +761,7 @@ class MarmotGroupReInit internal constructor(
                 Log.w(TAG) { "${lapsed.size} successor Welcome(s) passed their delivery deadline undelivered" }
                 save(s.copy(pendingWelcomes = live))
             }
-            live.mapNotNull { p ->
-                (Event.fromJsonOrNull(p.giftWrapJson) as? GiftWrapEvent)?.let { WelcomeDelivery(it, p.recipientPubKey, p.welcomeKind) }
-            }
+            live.mapNotNull { it.toDelivery() }
         }
 
     /** The app delivered the Welcome whose gift wrap id is [giftWrapId]. */
@@ -575,13 +783,14 @@ class MarmotGroupReInit internal constructor(
         // An unlinked device acts for the account no more (`device-group.md` "On the removed device").
         if (!isSupported || m.isUnlinkedDevice()) return emptyList()
         flushOutbox()
+        pruneExpired(now)
         retirePredecessors(now)
         answerOwed(now)
         val acted = mutableListOf<HexKey>()
         var sends = 0
         for (groupId in m.groupManager.activeGroupIds()) {
             try {
-                when (adminStep(groupId, now, sends < MAX_SENDS_PER_PASS)) {
+                when (adminMutex.withLock { adminStep(groupId, now, sends < MAX_SENDS_PER_PASS) }) {
                     StepOutcome.SENT -> {
                         sends++
                         acted += groupId
@@ -608,8 +817,24 @@ class MarmotGroupReInit internal constructor(
      */
     suspend fun sendOwed(now: Long = TimeUtils.now()): Int {
         if (!isSupported || m.isUnlinkedDevice()) return 0
+        pruneExpired(now)
         return flushOutbox() + answerOwed(now)
     }
+
+    /**
+     * Erases this device's own offers past their `not_after` (with their private keys: no ReInit
+     * Welcome can join with a lapsed KeyPackage) and, in an admin's collecting upgrades, the
+     * received offers that lapsed.
+     */
+    private suspend fun pruneExpired(now: Long) =
+        mutex.withLock {
+            val s = state()
+            val lapsed = s.offers.filter { it.notAfter < now }
+            val upgrades = s.upgrades.map { u -> if (u.phase == ReInitAdminUpgrade.PHASE_COMMITTED || u.offers.none { it.notAfter < now }) u else u.copy(offers = u.offers.filter { it.notAfter >= now }) }
+            if (lapsed.isEmpty() && upgrades.indices.all { upgrades[it] === s.upgrades[it] }) return@withLock
+            save(s.copy(offers = s.offers - lapsed.toSet(), upgrades = upgrades))
+            lapsed.forEach { it.wipe() }
+        }
 
     private enum class StepOutcome { IDLE, ACTED, SENT }
 
@@ -627,7 +852,7 @@ class MarmotGroupReInit internal constructor(
             if (upgrade.dueAt > now) return StepOutcome.ACTED
         }
         if (upgrade.phase == ReInitAdminUpgrade.PHASE_COMMITTED) {
-            return if (completeUpgrade(groupId, now) != null) StepOutcome.ACTED else StepOutcome.IDLE
+            return if (completeUpgradeLocked(groupId, now) != null) StepOutcome.ACTED else StepOutcome.IDLE
         }
         // MDK cancels the schedule once a leaf loses the capability, this device its admin rights,
         // or the group its eligibility; a lifecycle that is not Stable only waits.
@@ -641,7 +866,7 @@ class MarmotGroupReInit internal constructor(
         if (upgrade.phase == ReInitAdminUpgrade.PHASE_SCHEDULED) {
             if (now < upgrade.dueAt || !maySend) return StepOutcome.IDLE
             return try {
-                requestUpgrade(groupId, upgrade.targetCiphersuite, now)
+                requestUpgradeLocked(groupId, upgrade.targetCiphersuite, now)
                 StepOutcome.SENT
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -664,7 +889,7 @@ class MarmotGroupReInit internal constructor(
                 return maxOf(StepOutcome.ACTED, adminStep(groupId, now, maySend))
             }
             if (now - upgrade.requestedAt >= REREQUEST_SECS && maySend) {
-                requestUpgrade(groupId, upgrade.targetCiphersuite, now)
+                requestUpgradeLocked(groupId, upgrade.targetCiphersuite, now)
                 return StepOutcome.SENT
             }
             return StepOutcome.IDLE
@@ -676,15 +901,15 @@ class MarmotGroupReInit internal constructor(
         }
         if (now < (upgradeIn(groupId)?.dueAt ?: return StepOutcome.IDLE) || !maySend) return StepOutcome.IDLE
         return try {
-            if (commitUpgrade(groupId, now)) {
+            if (commitUpgradeLocked(groupId, now)) {
                 StepOutcome.SENT
             } else {
-                upgradeIn(groupId)?.let { retryLater(it, now) }
+                // Unacknowledged: the record stays committed, and the next pass retries the publish.
                 StepOutcome.SENT
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            upgradeIn(groupId)?.let { retryLater(it, now) }
+            upgradeIn(groupId)?.takeIf { it.phase != ReInitAdminUpgrade.PHASE_COMMITTED }?.let { retryLater(it, now) }
             throw e
         }
     }
@@ -813,14 +1038,31 @@ class MarmotGroupReInit internal constructor(
     ): Boolean {
         val suite = MlsCiphersuite.fromId(request.targetCiphersuite) ?: return false
         val ownLeaf = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return false
+
+        fun ReInitStoreState.mine() = offers.filter { it.oldNostrGroupId == nostrGroupId && it.oldLeafIndex == group.leafIndex && it.oldLeafSignatureKey.contentEquals(ownLeaf.signatureKey) && it.targetCiphersuite == suite.id }
+
+        // MDK's O(1) reuse: the same KeyPackage answers every request while it has a week left.
+        fun List<ReInitOwnOffer>.retained() = firstOrNull { it.notAfter >= now + GroupReInitV1.MIN_OFFER_REMAINING_LIFETIME_SECS }
+        val reusable =
+            mutex.withLock {
+                val mine = state().mine()
+                if (mine.any { request.requestId in it.answeredRequestIds }) return false
+                mine.retained()
+            }
+        // A new one is minted outside the lock: its account proofs go through the signer, which may
+        // wait on the user (NIP-46, NIP-55) while every other ReInit call must still answer.
+        val minted = if (reusable == null) mintOffer(nostrGroupId, group, ownLeaf.signatureKey, suite) else null
         val offer =
             mutex.withLock {
                 val s = state()
-                val mine = s.offers.filter { it.oldNostrGroupId == nostrGroupId && it.oldLeafIndex == group.leafIndex && it.oldLeafSignatureKey.contentEquals(ownLeaf.signatureKey) && it.targetCiphersuite == suite.id }
-                if (mine.any { request.requestId in it.answeredRequestIds }) return false
-                // MDK's O(1) reuse: the same KeyPackage answers every request while it has a week left.
-                val retained = mine.firstOrNull { it.notAfter >= now + GroupReInitV1.MIN_OFFER_REMAINING_LIFETIME_SECS }
-                val chosen = retained ?: mintOffer(nostrGroupId, group, ownLeaf.signatureKey, suite)
+                val mine = s.mine()
+                if (mine.any { request.requestId in it.answeredRequestIds }) {
+                    minted?.wipe()
+                    return false
+                }
+                // Another answer may have stored an offer meanwhile: that one wins, ours is dropped.
+                val chosen = mine.retained() ?: minted ?: reusable ?: return false
+                if (chosen !== minted) minted?.wipe()
                 val answered = (chosen.answeredRequestIds + request.requestId).takeLast(MAX_ANSWERED_REQUEST_IDS)
                 val updated = ReInitOwnOffer(chosen.oldNostrGroupId, chosen.oldLeafIndex, chosen.oldLeafSignatureKey, chosen.targetCiphersuite, chosen.bundle, chosen.wrapPrivateKey, chosen.notAfter, answered)
                 save(s.copy(offers = s.offers.filterNot { it.bundle.contentEquals(chosen.bundle) } + updated))
@@ -845,7 +1087,7 @@ class MarmotGroupReInit internal constructor(
         val components = (successorComponents() + GroupReInitRules.requiredComponents(group.view().extensions)).distinct()
         val wrapKey = if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in m.advertisedComponents) XWing.generateKeyPair() else null
         val bundle =
-            CurrentProfileGroupFactory.createKeyPackage(m.signer, false, suite, components, false, wrapKey, m.supportedCiphersuites, m.pqKeyPairOrNull()) { key ->
+            CurrentProfileGroupFactory.createKeyPackage(m.signer, false, suite, components, m.ratchetTreeBlobs != null, wrapKey, m.supportedCiphersuites, m.pqKeyPairOrNull()) { key ->
                 listOf(GroupReInitRules.leafProofComponent(GroupReInitV1.signLeafProof(group, key))) + m.deviceGroups?.ownTagComponents(key).orEmpty()
             }
         val notAfter =
@@ -967,7 +1209,7 @@ class MarmotGroupReInit internal constructor(
         if (bundle.keyPackage.cipherSuite != reinit.cipherSuite) return MarmotIngestResult.Failure("reinit_predecessor_mismatch: the offer is not of the ReInit's suite")
         // `features/ratchet-tree-reference.md`: the tree inline or by reference, never both.
         val ratchetTree =
-            when (val tree = m.inboundProcessor.referencedRatchetTree(reference, welcomeBytes, bundle)) {
+            when (val tree = m.inboundProcessor.referencedRatchetTree(reference, welcomeBytes, bundle, predecessor = old)) {
                 is MarmotInboundProcessor.ReferencedTree.Inline -> null
                 is MarmotInboundProcessor.ReferencedTree.Fetched -> tree.bytes
                 is MarmotInboundProcessor.ReferencedTree.Refused -> return MarmotIngestResult.Failure(tree.reason)
@@ -998,27 +1240,36 @@ class MarmotGroupReInit internal constructor(
             )
         } catch (e: IllegalStateException) {
             return MarmotIngestResult.Failure(e.message ?: "reinit Welcome refused", e)
+        } catch (e: IllegalArgumentException) {
+            // A malformed `0x8010` in a successor leaf, say.
+            return MarmotIngestResult.Failure(e.message ?: "reinit Welcome refused", e)
         }
         val joined = staged.join()
         val newNostrId = joined.currentNostrGroupId() ?: return MarmotIngestResult.Failure("the successor carries no routing")
-        if (m.groupManager.isMember(newNostrId)) return MarmotIngestResult.AlreadyInGroup(newNostrId)
+        // Held already, with this predecessor's lineage unrecorded: a crash came between the
+        // adoption and the save below. This Welcome, just verified against the predecessor, names
+        // that successor, so the adoption is finished and the bookkeeping written now.
+        val alreadyHeld = m.groupManager.isMember(newNostrId)
         m.adoptSuccessorGroup(newNostrId, joined, predecessor = oldId)
+        val held = m.groupManager.getGroup(newNostrId) ?: joined
         mutex.withLock {
             val s = state()
-            s.offers.filter { it.oldNostrGroupId == oldId }.forEach { it.wrapPrivateKey.fill(0) }
+            val retired = s.offers.filter { it.oldNostrGroupId == oldId }
             save(
                 s.copy(
-                    offers = s.offers.filterNot { it.oldNostrGroupId == oldId },
+                    offers = s.offers - retired.toSet(),
                     lineage = s.lineage + (oldId to newNostrId),
-                    links = s.links.withLink(linkOf(oldId, newNostrId, joined)),
+                    links = s.links.withLink(linkOf(oldId, newNostrId, held)),
                     // MDK's `record_reinit_accepted_welcome_in`: the digest, and the PSK erased.
                     acceptedWelcomes = (s.acceptedWelcomes + digest).takeLast(MAX_ACCEPTED_WELCOMES),
                     predecessors = s.predecessors.map { if (it.nostrGroupId == oldId) it.copy(erased = true) else it },
                     deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == oldId },
                 ),
             )
+            retired.forEach { it.wipe() }
         }
         Log.d(TAG) { "Followed the ReInit of ${oldId.take(8)}… into ${newNostrId.take(8)}…" }
+        if (alreadyHeld) return MarmotIngestResult.AlreadyInGroup(newNostrId)
         return MarmotIngestResult.JoinedGroup(newNostrId, needsKeyPackageRotation = false)
     }
 
@@ -1037,24 +1288,34 @@ class MarmotGroupReInit internal constructor(
             MarmotIngestResult.Ignored(DEFERRED)
         }
 
-    /** Re-evaluates the Welcomes deferred for [nostrGroupId] (MDK's `reevaluate_pending_reinit_welcomes`). */
+    /**
+     * Re-evaluates the Welcomes deferred for [nostrGroupId] (MDK's `reevaluate_pending_reinit_welcomes`).
+     * Each stays in [store] until a definitive answer: one that still waits is not touched (no
+     * rewrite), and a crash mid-retry loses none.
+     */
     private suspend fun retryDeferred(nostrGroupId: HexKey) {
-        val waiting =
-            mutex.withLock {
-                val s = state()
-                val mine = s.deferredWelcomes.filter { it.oldNostrGroupId == nostrGroupId }
-                if (mine.isNotEmpty()) save(s.copy(deferredWelcomes = s.deferredWelcomes - mine.toSet()))
-                mine
-            }
+        val waiting = mutex.withLock { state().deferredWelcomes.filter { it.oldNostrGroupId == nostrGroupId } }
         for (w in waiting) {
-            val rumor = Event.fromJsonOrNull(w.rumorJson) ?: continue
+            val rumor = Event.fromJsonOrNull(w.rumorJson)
             val result =
-                when {
-                    rumor is WelcomeEvent -> tryJoin(rumor)
-                    rumor.kind == MarmotPqWelcomeV1.KIND -> tryJoinPq(rumor)
-                    else -> null
+                try {
+                    when {
+                        rumor is WelcomeEvent -> tryJoin(rumor)
+                        rumor?.kind == MarmotPqWelcomeV1.KIND -> tryJoinPq(rumor)
+                        else -> null
+                    }
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    MarmotIngestResult.Failure("deferred ReInit Welcome failed: ${e.message}", e)
                 }
             Log.d(TAG) { "Deferred ReInit Welcome for ${nostrGroupId.take(8)}…: $result" }
+            if (result == MarmotIngestResult.Ignored(DEFERRED)) continue
+            // Joined, refused, or no offer of ours opens it any more: it never will.
+            mutex.withLock {
+                val s = state()
+                val left = s.deferredWelcomes.filterNot { it.oldNostrGroupId == w.oldNostrGroupId && it.rumorJson == w.rumorJson }
+                if (left.size != s.deferredWelcomes.size) save(s.copy(deferredWelcomes = left))
+            }
         }
     }
 
@@ -1065,8 +1326,9 @@ class MarmotGroupReInit internal constructor(
     ) {
         val group = m.groupManager.getGroup(nostrGroupId) ?: return
         if (group.reInitPending == null) return
-        // A frozen group applies no later commit, so the one that froze it lands here once.
-        if (committer != null) recordReInitializedRow(nostrGroupId, committer)
+        // A frozen group applies no later commit, so the one that froze it lands here once. This
+        // device's own ReInit gets its row once it settles ([noteSettled]).
+        if (committer != null && !isOwnReInit(nostrGroupId, group)) recordReInitializedRow(nostrGroupId, committer)
         // The ReInit opened a convergence pass; carry it to settlement, which [onSettled] follows.
         m.carryConvergence()
         onSettled(nostrGroupId)
@@ -1090,18 +1352,35 @@ class MarmotGroupReInit internal constructor(
     private suspend fun noteSettled(
         nostrGroupId: HexKey,
         now: Long,
-    ) = mutex.withLock {
-        val s = state()
-        if (s.predecessors.any { it.nostrGroupId == nostrGroupId }) return@withLock
-        val cap = now + GroupReInitV1.MAX_OFFER_LIFETIME_SECS
-        val upgrade = s.upgrades.firstOrNull { it.nostrGroupId == nostrGroupId && it.phase == ReInitAdminUpgrade.PHASE_COMMITTED }
-        val deadline =
-            if (upgrade != null) {
-                minOf(cap, upgrade.offers.minOfOrNull { it.notAfter } ?: cap)
-            } else {
-                s.offers.filter { it.oldNostrGroupId == nostrGroupId }.maxOfOrNull { it.notAfter } ?: cap
+    ) {
+        val first =
+            mutex.withLock {
+                val s = state()
+                if (s.predecessors.any { it.nostrGroupId == nostrGroupId }) return@withLock false
+                val cap = now + GroupReInitV1.MAX_OFFER_LIFETIME_SECS
+                val upgrade = s.upgrades.firstOrNull { it.nostrGroupId == nostrGroupId && it.phase == ReInitAdminUpgrade.PHASE_COMMITTED }
+                val deadline =
+                    if (upgrade != null) {
+                        minOf(cap, upgrade.offers.minOfOrNull { it.notAfter } ?: cap)
+                    } else {
+                        s.offers.filter { it.oldNostrGroupId == nostrGroupId }.maxOfOrNull { it.notAfter } ?: cap
+                    }
+                save(s.copy(predecessors = s.predecessors + ReInitPredecessor(nostrGroupId, now, deadline)))
+                true
             }
-        save(s.copy(predecessors = s.predecessors + ReInitPredecessor(nostrGroupId, now, deadline)))
+        // This device's own ReInit, confirmed at once or on a later retry, gets its row here, once.
+        val group = m.groupManager.getGroup(nostrGroupId) ?: return
+        if (first && isOwnReInit(nostrGroupId, group)) recordReInitializedRow(nostrGroupId, m.signer.pubKey)
+    }
+
+    /** Whether the ReInit [group] holds is the one this device committed (its upgrade record names that successor). */
+    private suspend fun isOwnReInit(
+        nostrGroupId: HexKey,
+        group: MlsGroup,
+    ): Boolean {
+        val reinit = group.reInitPending ?: return false
+        val upgrade = upgradeIn(nostrGroupId) ?: return false
+        return upgrade.phase == ReInitAdminUpgrade.PHASE_COMMITTED && reinit.groupId.contentEquals(upgrade.newGroupId)
     }
 
     /**
@@ -1116,7 +1395,12 @@ class MarmotGroupReInit internal constructor(
         }
         val lapsed = mutex.withLock { state().predecessors.filter { !it.erased && now >= it.abandonmentDeadline }.map { it.nostrGroupId } }
         lapsed.forEach { erase(it) }
-        mutex.withLock { state().deferredWelcomes.map { it.oldNostrGroupId }.distinct() }.forEach { retryDeferred(it) }
+        // Only where a retry can decide: the predecessor settled its ReInit, or is gone. One still
+        // waiting for its commit is left alone until [onSettled].
+        mutex
+            .withLock { state().deferredWelcomes.map { it.oldNostrGroupId }.distinct() }
+            .filter { m.groupManager.getGroup(it) == null || isRetired(it) }
+            .forEach { retryDeferred(it) }
     }
 
     private suspend fun erase(
@@ -1124,7 +1408,7 @@ class MarmotGroupReInit internal constructor(
         dismissed: Boolean = false,
     ) = mutex.withLock {
         val s = state()
-        s.offers.filter { it.oldNostrGroupId == nostrGroupId }.forEach { it.wrapPrivateKey.fill(0) }
+        val retired = s.offers.filter { it.oldNostrGroupId == nostrGroupId }
         val known = s.predecessors.any { it.nostrGroupId == nostrGroupId }
         val now = TimeUtils.now()
         val predecessors =
@@ -1135,11 +1419,12 @@ class MarmotGroupReInit internal constructor(
             }
         save(
             s.copy(
-                offers = s.offers.filterNot { it.oldNostrGroupId == nostrGroupId },
+                offers = s.offers - retired.toSet(),
                 deferredWelcomes = s.deferredWelcomes.filterNot { it.oldNostrGroupId == nostrGroupId },
                 predecessors = predecessors,
             ),
         )
+        retired.forEach { it.wipe() }
     }
 
     /**
@@ -1291,7 +1576,19 @@ class MarmotGroupReInit internal constructor(
         return ok
     }
 
-    private suspend fun dropUpgrade(nostrGroupId: HexKey) = mutex.withLock { save(state().let { s -> s.copy(upgrades = s.upgrades.filterNot { it.nostrGroupId == nostrGroupId }) }) }
+    private suspend fun dropUpgrade(nostrGroupId: HexKey) =
+        mutex.withLock {
+            val s = state()
+            val dropped = s.upgrades.filter { it.nostrGroupId == nostrGroupId }
+            save(s.copy(upgrades = s.upgrades - dropped.toSet(), phase2 = s.phase2.filterNot { it.oldNostrGroupId == nostrGroupId }))
+            dropped.forEach { it.creatorPrivateKey.fill(0) }
+        }
+
+    /** Zeroes this offer's private keys in memory: the KeyPackage bundle (init, encryption and signature keys) and the wrap key. */
+    private fun ReInitOwnOffer.wipe() {
+        bundle.fill(0)
+        wrapPrivateKey.fill(0)
+    }
 
     /** Phase 2 cannot run (an offer lapsed): MDK erases the PSK and the offers and ends the upgrade. */
     private suspend fun abandonPhase2(nostrGroupId: HexKey) {
@@ -1369,6 +1666,37 @@ class MarmotGroupReInit internal constructor(
 
         /** The [MarmotIngestResult.Ignored] reason of a ReInit Welcome held for its commit. */
         const val DEFERRED = "reinit welcome deferred until its ReInit commit applies"
+
+        /** How many validated offers [isSelectable] remembers. */
+        private const val MAX_VALIDATED_OFFERS = 1024
+
+        /**
+         * The event size a successor Welcome must fit: the 2 MiB `transports/nostr.md` asks group and
+         * inbox relays to accept (MDK's operated relays' `max_event_bytes`).
+         */
+        const val MAX_WELCOME_EVENT_BYTES = 2L * 1024 * 1024
+
+        /** A parent node's bytes besides its HPKE key: parent hash, unmerged leaves, framing. */
+        private const val PARENT_NODE_OVERHEAD_BYTES = 96L
+
+        /** A Welcome's bytes besides the tree: GroupInfo, its signature, one recipient's secrets. */
+        private const val WELCOME_OVERHEAD_BYTES = 8_192L
+
+        /**
+         * A gift-wrapped Welcome carrying [treeBytes] inline, on the wire: base64 inside two NIP-44
+         * layers, each again base64, about 7/3 of the MLS bytes (as `RatchetTreeSendPolicy.WHEN_LARGE`).
+         */
+        internal fun estimatedWelcomeWireBytes(treeBytes: Long): Long = (treeBytes + WELCOME_OVERHEAD_BYTES) * 7 / 3
+
+        /** Why an inline Phase 2 Welcome of a successor of [memberCount] leaves whose tree is about [estimatedTreeBytes] cannot go out, or null. */
+        internal fun inlineWelcomeProblem(
+            estimatedTreeBytes: Long,
+            memberCount: Int,
+        ): String? {
+            val wire = estimatedWelcomeWireBytes(estimatedTreeBytes)
+            if (wire <= MAX_WELCOME_EVENT_BYTES) return null
+            return "reinit_welcome_too_large: a Welcome into the successor of $memberCount leaves would be about $wire bytes, past $MAX_WELCOME_EVENT_BYTES, and not every offer takes the tree by reference"
+        }
 
         /** MDK's `ReInitDeferredCapacity`. */
         const val DEFERRED_CAPACITY = "reinit_deferred_capacity: too many ReInit Welcomes wait for their commit"

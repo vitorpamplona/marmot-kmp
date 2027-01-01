@@ -26,10 +26,12 @@ import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.WireFormat
+import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.EncryptedGroupSecrets
 import com.vitorpamplona.mls.messages.GroupInfo
 import com.vitorpamplona.mls.messages.GroupSecrets
 import com.vitorpamplona.mls.messages.KeyPackageBundle
+import com.vitorpamplona.mls.messages.PreSharedKeyId
 import com.vitorpamplona.mls.messages.Welcome
 import com.vitorpamplona.mls.schedule.KeySchedule
 
@@ -55,7 +57,9 @@ object WelcomeInspection {
 
     /**
      * Inspect [welcomeBytes] (an `MLSMessage` of wire format `mls_welcome`) with [bundle], the KeyPackage it
-     * is addressed to. Supports Welcomes that fold in no PSK, which is every Welcome but a ReInit's.
+     * is addressed to. A ReInit's Epoch-1 Welcome folds in the [predecessor]'s resumption PSK
+     * (`protocol-core/reinit.md`): it opens only with that group at the epoch the PSK names. Every
+     * other Welcome folds in no PSK.
      *
      * @throws IllegalArgumentException when the Welcome does not parse, names no secrets for [bundle], or
      *   does not decrypt.
@@ -66,6 +70,7 @@ object WelcomeInspection {
     fun inspect(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
+        predecessor: MlsGroup? = null,
     ): InspectedWelcome {
         val message = MlsMessage.decodeTls(TlsReader(welcomeBytes))
         require(message.wireFormat == WireFormat.WELCOME) { "Expected a Welcome" }
@@ -86,8 +91,15 @@ object WelcomeInspection {
                 mine.encryptedGroupSecrets.ciphertext,
             )
         val groupSecrets = GroupSecrets.decodeTls(TlsReader(groupSecretsBytes))
-        require(groupSecrets.psks.isEmpty()) { "A Welcome that folds in a PSK is not inspected here" }
-        val pskSecret = KeySchedule.pskSecret(emptyList(), suite)
+        val psks =
+            groupSecrets.psks.map { id ->
+                require(predecessor != null && id is PreSharedKeyId.Resumption && id.pskGroupId.contentEquals(predecessor.groupId) && id.pskEpoch == predecessor.epoch) {
+                    "A Welcome that folds in a PSK other than its predecessor's resumption PSK is not inspected here"
+                }
+                id to predecessor.resumptionPsk
+            }
+        val pskSecret = KeySchedule.pskSecret(psks, suite)
+        psks.forEach { it.second.fill(0) }
         // RFC 9420 §8: member_secret = Extract(joiner_secret, psk_secret); welcome_secret = DeriveSecret(., "welcome").
         val memberSecret = suite.hkdfExtract(groupSecrets.joinerSecret, pskSecret)
         val welcomeSecret = suite.deriveSecret(memberSecret, "welcome")

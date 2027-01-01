@@ -31,8 +31,8 @@ import kotlin.concurrent.Volatile
  * KeyPackage offers (with their private keys), an admin's open upgrades (with the successor
  * creator's private leaf key), the Welcomes Phase 2 still owes, the predecessor-to-successor
  * lineage, the reinitialized predecessors' retirement clocks, the ReInit Welcomes waiting for their
- * commit, and the kind 462/463 messages no relay has taken yet. It holds private keys, so the app
- * encrypts it at rest.
+ * commit, the kind 462/463 messages no relay has taken yet, and a Phase 2 staged before its
+ * successor was adopted. It holds private keys, so the app encrypts it at rest.
  */
 interface MarmotReInitStore {
     /** The saved blob, null when none was ever saved. Throws when the store cannot answer. */
@@ -151,7 +151,14 @@ class ReInitPredecessor(
     val settledAt: Long,
     /** After it the resumption PSK and every unused offer are erased, and no ReInit Welcome joins. */
     val abandonmentDeadline: Long,
-    /** The PSK and offers were erased: the deadline passed, the successor joined, or the notice was dismissed. */
+    /**
+     * MDK's `resumption_psk_erased`: the deadline passed, the successor joined, or the notice was
+     * dismissed. Its unused offers are gone (their private keys zeroed in memory) and no ReInit
+     * Welcome joins it any more. The resumption PSK itself is NOT gone: it stays in the
+     * predecessor's MLS state (`MlsGroupState`'s epoch secrets and retained resumption PSKs) in the
+     * app's `MlsGroupStateStore`, because mls-kmp has no call yet to wipe a frozen group's
+     * resumption secrets.
+     */
     val erased: Boolean = false,
     /** The user dismissed the "successor not received" notice. */
     val dismissed: Boolean = false,
@@ -203,6 +210,19 @@ class ReInitLineageLink(
     val primaryCreatorSignatureKey: ByteArray,
 )
 
+/**
+ * A Phase 2 built but not yet finished (`features/group-reinit.md`, Phase 2): the successor's
+ * state and its sealed Welcomes, saved before the successor is adopted, so a crash between the
+ * adoption and the bookkeeping resumes into this very successor instead of founding another one.
+ */
+class ReInitPhase2Staged(
+    val oldNostrGroupId: String,
+    val newNostrGroupId: String,
+    /** The successor's `MlsGroupState`, TLS-encoded: it holds the creator's private keys. */
+    val successorState: ByteArray,
+    val welcomes: List<ReInitPendingWelcome>,
+)
+
 /** Everything [MarmotReInitStore] holds. */
 class ReInitStoreState(
     val offers: List<ReInitOwnOffer> = emptyList(),
@@ -218,6 +238,8 @@ class ReInitStoreState(
     val outbox: List<OutboundGroupEvent> = emptyList(),
     val owedAnswers: List<ReInitOwedAnswer> = emptyList(),
     val links: List<ReInitLineageLink> = emptyList(),
+    /** Phase 2s staged before their successor was adopted (layout 3). */
+    val phase2: List<ReInitPhase2Staged> = emptyList(),
 ) {
     fun copy(
         offers: List<ReInitOwnOffer> = this.offers,
@@ -230,16 +252,18 @@ class ReInitStoreState(
         outbox: List<OutboundGroupEvent> = this.outbox,
         owedAnswers: List<ReInitOwedAnswer> = this.owedAnswers,
         links: List<ReInitLineageLink> = this.links,
-    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox, owedAnswers, links)
+        phase2: List<ReInitPhase2Staged> = this.phase2,
+    ) = ReInitStoreState(offers, upgrades, pendingWelcomes, lineage, predecessors, acceptedWelcomes, deferredWelcomes, outbox, owedAnswers, links, phase2)
 
     /**
-     * Layout [FORMAT_V2]: layout 1's fields, in its order, each record extended at its end (see
-     * [decode] for the field list), then the predecessors, accepted Welcome digests, deferred
-     * Welcomes, the outbox ([DeviceGroupOutbox]'s bytes), the owed answers and the lineage links.
+     * Layout [FORMAT_V3]: layout 2 (layout 1's fields, in its order, each record extended at its
+     * end, see [decode] for the field list, then the predecessors, accepted Welcome digests,
+     * deferred Welcomes, the outbox ([DeviceGroupOutbox]'s bytes), the owed answers and the lineage
+     * links), then the staged Phase 2s.
      */
     fun encode(): ByteArray {
         val w = TlsWriter()
-        w.putOpaqueVarInt(FORMAT_V2.encodeToByteArray())
+        w.putOpaqueVarInt(FORMAT_V3.encodeToByteArray())
         w.putUint32(offers.size.toLong())
         for (o in offers) {
             w.putOpaqueVarInt(o.oldNostrGroupId.encodeToByteArray())
@@ -276,14 +300,7 @@ class ReInitStoreState(
             putSigned(w, u.requestEpoch)
             putSigned(w, u.commitEpoch)
         }
-        w.putUint32(pendingWelcomes.size.toLong())
-        for (p in pendingWelcomes) {
-            w.putOpaqueVarInt(p.id.encodeToByteArray())
-            w.putOpaqueVarInt(p.recipientPubKey.encodeToByteArray())
-            w.putOpaqueVarInt(p.giftWrapJson.encodeToByteArray())
-            w.putUint16(p.welcomeKind)
-            w.putUint64(p.deliverUntil)
-        }
+        putWelcomes(w, pendingWelcomes)
         w.putUint32(lineage.size.toLong())
         for ((old, new) in lineage) {
             w.putOpaqueVarInt(old.encodeToByteArray())
@@ -322,6 +339,13 @@ class ReInitStoreState(
             w.putUint16(l.ciphersuite)
             w.putOpaqueVarInt(l.primaryCreatorSignatureKey)
         }
+        w.putUint32(phase2.size.toLong())
+        for (p in phase2) {
+            w.putOpaqueVarInt(p.oldNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(p.newNostrGroupId.encodeToByteArray())
+            w.putOpaqueVarInt(p.successorState)
+            putWelcomes(w, p.welcomes)
+        }
         return w.toByteArray()
     }
 
@@ -329,8 +353,39 @@ class ReInitStoreState(
         /** Layout 1's tag. Never written any more, always read. */
         const val FORMAT = "marmot-reinit-v1"
 
-        /** The layout [encode] writes. A new layout is a new tag; this one never changes. */
+        /** Layout 2's tag. Never written any more, always read. */
         const val FORMAT_V2 = "marmot-reinit-v2"
+
+        /** The layout [encode] writes: layout 2 plus the staged Phase 2s. A new layout is a new tag; this one never changes. */
+        const val FORMAT_V3 = "marmot-reinit-v3"
+
+        private fun putWelcomes(
+            w: TlsWriter,
+            welcomes: List<ReInitPendingWelcome>,
+        ) {
+            w.putUint32(welcomes.size.toLong())
+            for (p in welcomes) {
+                w.putOpaqueVarInt(p.id.encodeToByteArray())
+                w.putOpaqueVarInt(p.recipientPubKey.encodeToByteArray())
+                w.putOpaqueVarInt(p.giftWrapJson.encodeToByteArray())
+                w.putUint16(p.welcomeKind)
+                w.putUint64(p.deliverUntil)
+            }
+        }
+
+        private fun readWelcomes(
+            r: TlsReader,
+            v2: Boolean,
+        ): List<ReInitPendingWelcome> =
+            List(r.readUint32().toInt()) {
+                ReInitPendingWelcome(
+                    r.readOpaqueVarInt().decodeToString(),
+                    r.readOpaqueVarInt().decodeToString(),
+                    r.readOpaqueVarInt().decodeToString(),
+                    r.readUint16(),
+                    if (v2) r.readUint64() else Long.MAX_VALUE,
+                )
+            }
 
         /** -1 (unknown) is stored as `u64::MAX`. */
         private fun putSigned(
@@ -339,18 +394,20 @@ class ReInitStoreState(
         ) = w.putUint64(if (value < 0) -1L else value)
 
         /**
-         * [encode] read back, layout 1 or 2; null bytes are an empty state, an unknown layout throws.
-         * A layout-1 blob reads with every later field at its default.
+         * [encode] read back, layout 1, 2 or 3; null bytes are an empty state, an unknown layout
+         * throws. An older blob reads with every later field at its default.
          */
         fun decode(bytes: ByteArray?): ReInitStoreState {
             if (bytes == null) return ReInitStoreState()
             val r = TlsReader(bytes)
-            val v2 =
+            val layout =
                 when (r.readOpaqueVarInt().decodeToString()) {
-                    FORMAT -> false
-                    FORMAT_V2 -> true
+                    FORMAT -> 1
+                    FORMAT_V2 -> 2
+                    FORMAT_V3 -> 3
                     else -> throw IllegalArgumentException("unknown ReInit store layout")
                 }
+            val v2 = layout >= 2
             val offers =
                 List(r.readUint32().toInt()) {
                     ReInitOwnOffer(
@@ -397,16 +454,7 @@ class ReInitStoreState(
                         commitEpoch = if (v2) r.readUint64() else -1,
                     )
                 }
-            val welcomes =
-                List(r.readUint32().toInt()) {
-                    ReInitPendingWelcome(
-                        r.readOpaqueVarInt().decodeToString(),
-                        r.readOpaqueVarInt().decodeToString(),
-                        r.readOpaqueVarInt().decodeToString(),
-                        r.readUint16(),
-                        if (v2) r.readUint64() else Long.MAX_VALUE,
-                    )
-                }
+            val welcomes = readWelcomes(r, v2)
             val lineage = LinkedHashMap<String, String>()
             repeat(r.readUint32().toInt()) { lineage[r.readOpaqueVarInt().decodeToString()] = r.readOpaqueVarInt().decodeToString() }
             if (!v2) {
@@ -433,8 +481,21 @@ class ReInitStoreState(
                         primaryCreatorSignatureKey = r.readOpaqueVarInt(),
                     )
                 }
+            val phase2 =
+                if (layout >= 3) {
+                    List(r.readUint32().toInt()) {
+                        ReInitPhase2Staged(
+                            oldNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                            newNostrGroupId = r.readOpaqueVarInt().decodeToString(),
+                            successorState = r.readOpaqueVarInt(),
+                            welcomes = readWelcomes(r, v2 = true),
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
             r.requireFullyConsumed("ReInitStoreState")
-            return ReInitStoreState(offers, upgrades, welcomes, lineage, predecessors, accepted, deferred, outbox, owed, links)
+            return ReInitStoreState(offers, upgrades, welcomes, lineage, predecessors, accepted, deferred, outbox, owed, links, phase2)
         }
 
         private fun readFlag(r: TlsReader): Boolean =
