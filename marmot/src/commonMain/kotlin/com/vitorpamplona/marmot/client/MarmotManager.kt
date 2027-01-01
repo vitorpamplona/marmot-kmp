@@ -4427,18 +4427,28 @@ class MarmotManager(
     /**
      * Replacements for every active KeyPackage due for its periodic refresh at [now], 6 to 7 days
      * after it was made (`foundation/key-packages.md`, "Refreshing a slot"), to publish. Run it on a
-     * timer; [nextKeyPackageRefreshAt] says when the next falls due.
+     * timer; [nextKeyPackageRefreshAt] says when the next falls due. Nothing on an unlinked device,
+     * which publishes no KeyPackage, nor for the slot of a suite it turned off, which is deleted
+     * ([droppedCiphersuiteSlotDeletion]), not refreshed.
      */
     suspend fun refreshAgedKeyPackages(
         relays: List<NormalizedRelayUrl>,
         now: Long = TimeUtils.now(),
     ): List<KeyPackageEvent> {
+        if (isUnlinkedDevice()) return emptyList()
         val due = keyPackageRotationManager.slotsDueForRefresh(now) - keyPackageRotationManager.slotsOfDroppedCiphersuites()
         return due.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
     }
 
-    /** When the next active KeyPackage's periodic refresh falls due; null without one. */
-    suspend fun nextKeyPackageRefreshAt(): Long? = keyPackageRotationManager.nextRefreshDueAt()
+    /**
+     * When the next KeyPackage [refreshAgedKeyPackages] would refresh falls due; null without one,
+     * and always null on an unlinked device ([isUnlinkedDevice]), so a timer on it sleeps instead of
+     * waking for a refresh that never comes.
+     */
+    suspend fun nextKeyPackageRefreshAt(): Long? {
+        if (isUnlinkedDevice()) return null
+        return keyPackageRotationManager.nextRefreshDueAt(excluding = keyPackageRotationManager.slotsOfDroppedCiphersuites())
+    }
 
     /**
      * Tell the manager that [event], a KeyPackage this manager minted, was

@@ -183,6 +183,28 @@ class MarmotPostQuantumSuiteTest {
         }
 
     @Test
+    fun aSlotOfASuiteTurnedOffIsNeverDueForRefresh() =
+        runBlocking<Unit> {
+            val alice = Member(listOf(1, pq.id))
+            val bob = Member(listOf(1, pq.id))
+            val bobs = bob.publish()
+            // A classical group consumes the primary, so the 0x0020 secondary is the only active KeyPackage.
+            alice.manager.createCurrentProfileGroup(nostrGroupId, listOf("wss://relay.invalid"), GroupProfileV1("classic", ""))
+            val selected = KeyPackageUtils.selectAllForInvite(bobs, bob.pubKey, TimeUtils.now(), alice.manager.inviteCompatibility(nostrGroupId))
+            assertEquals(listOf(bobs[0].id), selected.map { it.id })
+            val (_, welcomes) = alice.manager.addMembers(nostrGroupId, selected, emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
+            assertNotNull(bob.manager.nextKeyPackageRefreshAt(), "the secondary is due while its suite is on")
+
+            // The suite goes off and its deletion is not confirmed yet: the slot stays active, but it is
+            // deleted, never refreshed, so no refresh falls due for it (a timer on it would spin).
+            bob.manager.supportedCiphersuites = listOf(1)
+            val farFuture = TimeUtils.now() + 30 * 24 * 3600L
+            assertTrue(bob.manager.refreshAgedKeyPackages(emptyList(), farFuture).isEmpty())
+            assertNull(bob.manager.nextKeyPackageRefreshAt())
+        }
+
+    @Test
     fun aStaleSecondaryOfASuiteTurnedOffIsNotReplacedWithTheClassicalSuite() =
         runBlocking<Unit> {
             val bob = Member(listOf(1, pq.id), pqIdentity = true)
